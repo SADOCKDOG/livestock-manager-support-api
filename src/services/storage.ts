@@ -8,6 +8,7 @@
  *   analisis:<ticket_id>      -> resultado y primera respuesta automáticos
  *   analisis-reserva:<id>     -> fallo de persistencia de la primera respuesta
  *   estado-inicial:<usuario>:<id>:<orden>:<entrega>:<estado> -> cambio de estado sin respuesta
+ *   resolucion-confirmada:<id>:<cierre> -> fecha de aceptación del cierre
  *   confirmacion:<ticket_id>  -> comprobante si GitHub abrió el issue pero falló la ficha
  *   issue:<numero>            -> ticket_id          (para el webhook)
  *   ticket-usuario:<usuario>:<orden>:<id> -> índice de historial por ticket
@@ -97,18 +98,33 @@ function proyectarEstado(
     if (cambio.estado === 'analizada' && (RANGO_ESTADO[estado] > RANGO_ESTADO.analizada ||
       (analisis !== 'completado' && analisis !== undefined))) continue;
     if (cambio.estado === 'enviada' && estado === 'resuelta') continue;
-    const fecha = cambio.fecha ? new Date(cambio.fecha).toISOString() : ticket.updated_at;
+    const fecha = cambio.fecha ? new Date(cambio.fecha).toISOString() : null;
     cerrada_at = cambio.estado === 'resuelta' ? cerrada_at ?? fecha : null;
     estado = cambio.estado;
-    if (fecha > updated_at) updated_at = fecha;
+    if (fecha && fecha > updated_at) updated_at = fecha;
   }
   return {
     estado,
     cerrada_at,
-    confirmada_at: cerrada_at && ticket.confirmada_at && ticket.confirmada_at >= cerrada_at
+    confirmada_at: estado === 'resuelta' && ticket.confirmada_at &&
+      (!cerrada_at || ticket.confirmada_at >= cerrada_at)
       ? ticket.confirmada_at
       : null,
     updated_at,
+  };
+}
+
+function claveConfirmacionResolucion(ticket: Ticket): string {
+  const cierre = Date.parse(ticket.cerrada_at ?? '');
+  return `resolucion-confirmada:${ticket.ticket_id}:${Number.isFinite(cierre) ? cierre : 'sin-fecha'}`;
+}
+
+function aplicarConfirmacionResolucion(ticket: Ticket, fecha: string | null): Ticket {
+  if (!fecha || ticket.confirmada_at || ticket.estado !== 'resuelta') return ticket;
+  return {
+    ...ticket,
+    confirmada_at: fecha,
+    updated_at: fecha > ticket.updated_at ? fecha : ticket.updated_at,
   };
 }
 
@@ -327,7 +343,22 @@ export class Almacen {
       this.leerResultadoAnalisis(ticket),
       this.leerCambiosDelTicket(ticket),
     ]);
-    return componerTicket(ticket, resultado, cambios);
+    return this.agregarConfirmacionResolucion(componerTicket(ticket, resultado, cambios));
+  }
+
+  private async agregarConfirmacionResolucion(ticket: Ticket): Promise<Ticket> {
+    if (ticket.estado !== 'resuelta' || ticket.confirmada_at) return ticket;
+    const fecha = await this.kv.get<string>(claveConfirmacionResolucion(ticket), 'json');
+    return aplicarConfirmacionResolucion(ticket, fecha);
+  }
+
+  async confirmarResolucion(ticket: Ticket): Promise<string> {
+    const clave = claveConfirmacionResolucion(ticket);
+    const existente = await this.kv.get<string>(clave, 'json');
+    if (existente) return existente;
+    const fecha = new Date().toISOString();
+    await reintentarEscritura(() => this.kv.put(clave, JSON.stringify(fecha)));
+    return fecha;
   }
 
   async admiteEtiquetaAnalizada(ticketId: string): Promise<boolean | null> {
@@ -346,7 +377,7 @@ export class Almacen {
   async obtenerTicketConEstado(ticketId: string, userId: string): Promise<Ticket | null> {
     const ticket = await this.obtenerTicketBase(ticketId);
     if (ticket?.user_id !== userId) return null;
-    return componerTicket(ticket, null, await this.leerCambiosDelTicket(ticket));
+    return this.agregarConfirmacionResolucion(componerTicket(ticket, null, await this.leerCambiosDelTicket(ticket)));
   }
 
   private async leerRegistros<T>(claves: string[]): Promise<Map<string, T | null>> {
@@ -394,13 +425,18 @@ export class Almacen {
     );
     const cambios = await this.leerCambiosDeEstado(userId, tickets);
 
-    return Promise.all(tickets.map(async (ticket) => {
+    const proyectados = await Promise.all(tickets.map(async (ticket) => {
       const resultado = ticket.analisis_estado === 'pendiente' ?
         resultados.get(`analisis:${ticket.ticket_id}`) ??
           reservas.get(`analisis-reserva:${ticket.ticket_id}`) ??
           await this.guardarReservaVencida(ticket) : null;
       return componerTicket(ticket, resultado, cambios.get(ticket.ticket_id) ?? []);
     }));
+    const clavesConfirmacion = proyectados.filter(ticket => ticket.estado === 'resuelta' && !ticket.confirmada_at)
+      .map(claveConfirmacionResolucion);
+    const confirmaciones = await this.leerRegistros<string>(clavesConfirmacion);
+    return proyectados.map(ticket =>
+      aplicarConfirmacionResolucion(ticket, confirmaciones.get(claveConfirmacionResolucion(ticket)) ?? null));
   }
 
   /**
@@ -417,6 +453,7 @@ export class Almacen {
     cambios: {
       estado?: EstadoTicket;
       fechaEstado?: number;
+      fechaCierre?: number;
       entrega: string;
       analizadaExplicita?: boolean;
       respuesta?: RespuestaTicket;
@@ -443,7 +480,13 @@ export class Almacen {
         RANGO_ESTADO[ticket.estado] > RANGO_ESTADO.analizada);
     const fechaEstado = cambios.fechaEstado ?? Date.now();
     const desde = fechaEstadoEnFicha(ticket);
-    const estado = cambios.estado;
+    if (desde !== undefined) ticket.estado_desde = desde;
+    // Un comentario sobre un issue cerrado aporta una respuesta. Su fecha
+    // no sustituye al cierre, que solo se registra con el dato de GitHub.
+    if (cambios.estado === 'resuelta' && cambios.fechaCierre !== undefined) {
+      await this.guardarCambioDeEstado(ticket, { estado: 'resuelta', fecha: cambios.fechaCierre }, '');
+    }
+    const estado = cambios.estado === 'resuelta' ? undefined : cambios.estado;
     const modificaEstado = estado && !ignorarEstadoAnalizada &&
       (desde === undefined || fechaEstado > desde ||
         (fechaEstado === desde && RANGO_ESTADO[estado] >= RANGO_ESTADO[ticket.estado]));
@@ -451,17 +494,8 @@ export class Almacen {
     if (estado && modificaEstado) {
       ticket.estado = estado;
       ticket.estado_desde = fechaEstado;
-      // La fecha de cierre se fija la primera vez y no se toca despues: si el
-      // mantenedor reabre y vuelve a cerrar, interesa cuando quedo resuelta.
-      if (estado === 'resuelta' && !ticket.cerrada_at) {
-        ticket.cerrada_at = new Date().toISOString();
-      }
-      // Si el equipo la saca de `resuelta`, la confirmacion del usuario deja
-      // de tener sentido: se referia a una solucion que ya no esta vigente.
-      if (estado !== 'resuelta') {
-        ticket.cerrada_at = null;
-        ticket.confirmada_at = null;
-      }
+      ticket.cerrada_at = null;
+      ticket.confirmada_at = null;
     }
 
     ticket.respuestas = [...(ticket.respuestas ?? []), cambios.respuesta].slice(-50);
@@ -481,16 +515,14 @@ export class Almacen {
    */
   async anadirRespuesta(
     ticketId: string,
-    respuesta: RespuestaTicket | null,
-    cambios: { estado?: EstadoTicket; confirmada?: boolean } = {},
+    respuesta: RespuestaTicket,
+    cambios: { estado?: EstadoTicket } = {},
   ): Promise<Ticket | null> {
     const ticket = await this.obtenerTicketBase(ticketId);
     if (!ticket) return null;
-    if (respuesta) {
-      const respuestas = ticket.respuestas ?? [];
-      respuestas.push(respuesta);
-      ticket.respuestas = respuestas.slice(-50);
-    }
+    const desde = fechaEstadoEnFicha(ticket);
+    if (desde !== undefined) ticket.estado_desde = desde;
+    ticket.respuestas = [...(ticket.respuestas ?? []), respuesta].slice(-50);
     // El estado y la respuesta se escriben juntos por lo mismo que en
     // `aplicarEventoDeIssue`: separarlos deja una ventana en la que el usuario
     // ve su mensaje con el estado viejo, o el estado nuevo sin el mensaje.
@@ -501,10 +533,6 @@ export class Almacen {
         ticket.cerrada_at = null;
         ticket.confirmada_at = null;
       }
-    }
-    if (cambios.confirmada) {
-      ticket.confirmada_at = new Date().toISOString();
-      if (!ticket.cerrada_at) ticket.cerrada_at = ticket.confirmada_at;
     }
     ticket.updated_at = new Date().toISOString();
     await this.kv.put('ticket:' + ticketId, JSON.stringify(ticket));

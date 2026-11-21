@@ -1319,3 +1319,128 @@ test('una revisión sin fecha o reenviada no desplaza enviada fechada', async (t
   assert.equal((await enviarEventoGitHub('issues', sinFecha, entrega)).status, 200);
   assert.equal((await detalle(id)).estado, 'enviada');
 });
+
+const cierreHistorico = '2026-11-21T10:15:02.000Z';
+
+async function prepararCierreHistorico(
+  { kv, enviarEventoGitHub }: Awaited<ReturnType<typeof escenario>>, estado: 'revision' | 'curso',
+) {
+  const id = `historico-${estado}`;
+  const ficha = `ticket:${id}`;
+  const historico = {
+    ...registroLegado(id),
+    estado,
+    github_issue_number: 123,
+    updated_at: '2026-11-21T10:15:01.000Z',
+  };
+  assert.equal(Object.hasOwn(historico, 'estado_desde'), false);
+  await kv.put(ficha, JSON.stringify(historico));
+  await kv.put('issue:123', id);
+  await kv.put(`tickets-usuario:${userId}`, JSON.stringify([id]));
+  assert.equal((await enviarEventoGitHub('issues', {
+    action: 'closed',
+    issue: {
+      number: 123, state: 'closed', closed_at: cierreHistorico, updated_at: cierreHistorico, labels: [],
+    },
+  })).status, 200);
+  return { id, ficha, historico };
+}
+
+function comentarioEnCierre(texto: string, fechaCierre?: string) {
+  return {
+    action: 'created',
+    issue: {
+      number: 123, state: 'closed', closed_at: fechaCierre, updated_at: '2026-11-21T10:15:03.000Z', labels: [],
+    },
+    comment: { user: { type: 'User' }, body: texto, created_at: '2026-11-21T10:15:03.000Z' },
+  };
+}
+
+for (const estado of ['revision', 'curso'] as const) {
+  test(`confirmar un cierre histórico desde ${estado} conserva el estado y la fecha original`, async (t) => {
+    const recursos = await escenario(t);
+    const { solicitar, detalle, kv, github, enviarEventoGitHub } = recursos;
+    const { id, ficha, historico } = await prepararCierreHistorico(recursos, estado);
+    assert.equal((await detalle(id)).estado, 'resuelta');
+    assert.equal((await detalle(id)).cerrada_at, cierreHistorico);
+    const respuesta = await solicitar(`/tickets/${id}/confirmar`, {});
+    assert.equal(respuesta.status, 200);
+    const confirmacion = (await respuesta.json()).confirmada_at;
+    assert.ok(confirmacion);
+    const confirmada = await detalle(id);
+    assert.equal(confirmada.estado, 'resuelta');
+    assert.equal(confirmada.cerrada_at, cierreHistorico);
+    assert.equal(confirmada.confirmada_at, confirmacion);
+    assert.deepEqual(await kv.get(ficha, 'json'), historico);
+    const publicaciones = github.mock.callCount();
+    const reintento = await solicitar(`/tickets/${id}/confirmar`, {});
+    assert.equal(reintento.status, 200);
+    assert.equal((await reintento.json()).confirmada_at, confirmacion);
+    assert.equal(github.mock.callCount(), publicaciones);
+    const { tickets } = await (await solicitar('/tickets')).json();
+    assert.equal(tickets[0].estado, 'resuelta');
+    assert.equal(tickets[0].cerrada_at, cierreHistorico);
+
+    assert.equal((await solicitar(`/tickets/${id}/responder`, { texto: 'La incidencia sigue ocurriendo.' })).status, 200);
+    assert.equal((await detalle(id)).estado, 'revision');
+    const nuevoCierre = new Date(Date.now() + 1_000).toISOString();
+    assert.equal((await enviarEventoGitHub('issues', {
+      action: 'closed',
+      issue: { number: 123, state: 'closed', closed_at: nuevoCierre, updated_at: nuevoCierre, labels: [] },
+    })).status, 200);
+    const resueltaOtraVez = await detalle(id);
+    assert.equal(resueltaOtraVez.estado, 'resuelta');
+    assert.equal(resueltaOtraVez.cerrada_at, nuevoCierre);
+    assert.equal(resueltaOtraVez.confirmada_at, null);
+  });
+}
+
+test('los comentarios tardíos del equipo respetan la fecha de cierre histórica', async (t) => {
+  const recursos = await escenario(t);
+  const { detalle, enviarEventoGitHub } = recursos;
+  const { id } = await prepararCierreHistorico(recursos, 'revision');
+  for (const [mensaje, fechaCierre] of [
+    ['Nota posterior con fecha de cierre.', cierreHistorico],
+    ['Nota posterior sin fecha de cierre.', undefined],
+  ] as const) {
+    const evento = await enviarEventoGitHub('issue_comment', comentarioEnCierre(mensaje, fechaCierre));
+    assert.equal(evento.status, 200);
+    const ticket = await detalle(id);
+    assert.equal(ticket.estado, 'resuelta');
+    assert.equal(ticket.cerrada_at, cierreHistorico);
+    assert.ok(ticket.respuestas?.some(r => r.autor === 'equipo' && r.texto === mensaje && r.cierre));
+  }
+});
+
+test('confirmar un cierre histórico desde una réplica obsoleta conserva el mensaje humano concurrente', async (t) => {
+  const recursos = await escenario(t);
+  const { solicitar, detalle, kv, enviarEventoGitHub } = recursos;
+  const { id, ficha, historico } = await prepararCierreHistorico(recursos, 'curso');
+  const mensaje = 'Nota del equipo mientras el usuario confirma el cierre.';
+  const leer = kv.get;
+  let replicaObsoleta = false;
+  t.mock.method(kv, 'get', async (clave: string | string[], tipo?: string) =>
+    replicaObsoleta && clave === ficha ? structuredClone(historico) : leer(clave, tipo));
+  const github = globalThis.fetch;
+  let fichaConRespuesta: unknown;
+  t.mock.method(globalThis, 'fetch', async (url: string, opciones: RequestInit) => {
+    if (String(url).endsWith('/comments') && String(opciones.body).includes('Confirmo que la solucion funciona.')) {
+      assert.equal((await enviarEventoGitHub('issue_comment', comentarioEnCierre(mensaje, cierreHistorico))).status, 200);
+      fichaConRespuesta = await leer(ficha, 'json');
+      replicaObsoleta = true;
+    }
+    return github(url, opciones);
+  });
+
+  const respuesta = await solicitar(`/tickets/${id}/confirmar`, {});
+  replicaObsoleta = false;
+  assert.ok(fichaConRespuesta);
+  assert.equal(respuesta.status, 200);
+  assert.deepEqual(await kv.get(ficha, 'json'), fichaConRespuesta);
+  assert.ok((await respuesta.json()).confirmada_at);
+  const confirmada = await detalle(id);
+  assert.equal(confirmada.estado, 'resuelta');
+  assert.equal(confirmada.cerrada_at, cierreHistorico);
+  assert.ok(confirmada.confirmada_at);
+  assert.ok(confirmada.respuestas?.some(r => r.autor === 'equipo' && r.texto === mensaje));
+});

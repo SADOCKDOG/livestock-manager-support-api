@@ -595,8 +595,9 @@ rutas.post('/:id/confirmar', requiereSesion, async (c) => {
     await cambiarAperturaDelIssue(c.env, ticket.github_issue_number, false);
   }
 
-  const actualizado = await almacen.anadirRespuesta(id, null, { confirmada: true });
-  return c.json({ confirmada_at: actualizado?.confirmada_at ?? null });
+  const fecha = await almacen.confirmarResolucion(ticket).catch(() => null);
+  if (!fecha) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
+  return c.json({ confirmada_at: fecha });
 });
 
 rutas.get('/:id', requiereSesion, async (c) => {

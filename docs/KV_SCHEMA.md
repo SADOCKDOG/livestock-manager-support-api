@@ -34,6 +34,7 @@ interface Usuario {
 | `analisis:<ticket_id>` | `ResultadoAnalisis` (JSON) | — | Resultado final y primera respuesta automática |
 | `analisis-reserva:<ticket_id>` | `ResultadoAnalisis` (JSON) | — | Acuse persistente y `fallido` cuando falta el resultado principal |
 | `estado-inicial:<usuario>:<ticket_id>:<orden>:<entrega>:<estado>` | `1` (texto) | — | Cambio de estado recibido en una entrega sin respuesta |
+| `resolucion-confirmada:<ticket_id>:<cierre>` | fecha ISO (cadena JSON) | — | Aceptación del cierre vigente, separada de la ficha |
 | `confirmacion:<ticket_id>` | `ConfirmacionPendiente` (JSON) | 86400 s (24 h) | Ficha y contexto confirmados si GitHub ya abrió el issue y falló la escritura de la ficha |
 | `issue:<numero>` | `ticket_id` (texto) | — | Mapeo número de issue GitHub → ticket (para el webhook) |
 | `ticket-usuario:<user_id_codificado>:<orden>:<ticket_id>` | `ticket_id` (texto) | — | Entrada de historial independiente, orden lexicográfico de más reciente a más antigua |
@@ -97,14 +98,24 @@ consultan también el estado proyectado.
 
 `estado_desde` recoge en milisegundos la fecha del estado escrito con un
 comentario o una reapertura desde la app. La consulta usa `updated_at`
-como referencia en fichas antiguas avanzadas que carecen del campo. Para
-entregas sin respuesta se usa la fecha de GitHub, con `issue.closed_at` cuando
-está disponible para un issue cerrado. Una entrega sin fecha usa una clave
+como referencia en fichas antiguas avanzadas que carecen del campo. Al
+añadir un mensaje sin cambiar de estado se conserva esa referencia antes
+de actualizar la ficha. Para entregas sin respuesta se usa la fecha de GitHub,
+con `issue.closed_at` cuando está disponible. Los comentarios en issues
+cerrados conservan el cierre original, incluso si el comentario omite esa fecha.
+Una entrega sin fecha usa una clave
 estable y queda por detrás de cualquier estado fechado. El identificador de
 entrega evita duplicar claves al reenviar un evento. En empate se conserva el
 estado de mayor rango. Esta preferencia no indica el orden real de GitHub.
 El listado agrupa las lecturas por usuario y conserva las claves del esquema
 anterior y el indicador `enviada_manual` de fichas antiguas.
+
+La confirmación de resolución se guarda por ticket y fecha de cierre en
+milisegundos. Las fichas cerradas sin fecha usan el sufijo `sin-fecha`. Leer el
+ticket combina esa confirmación con la ficha y el cierre proyectado. Un
+reintento devuelve la fecha ya guardada. Una reapertura y un cierre nuevo
+fechado tienen una confirmación propia. Los valores `confirmada_at`
+embebidos en fichas antiguas siguen siendo válidos para el cierre correspondiente.
 
 El resultado `fallido` conserva el estado del ticket y aporta un acuse. Si
 las tres escrituras del resultado fallan, el Worker intenta dejar ese acuse en

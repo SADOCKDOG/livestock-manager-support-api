@@ -203,11 +203,13 @@ rutas.post('/github', async (c) => {
   const fechaCierre = payload.issue?.state === 'closed' ? payload.issue.closed_at : undefined;
   const fechaComentario = respuesta ? payload.comment?.created_at : undefined;
   const fecha = Date.parse(fechaComentario ?? fechaCierre ?? payload.issue?.updated_at ?? '');
+  const cierre = Date.parse(fechaCierre ?? '');
 
   const almacen = new Almacen(c.env.TICKETS_KV);
   const ticket = await almacen.aplicarEventoDeIssue(numero, {
     estado: estado ?? undefined,
     fechaEstado: Number.isFinite(fecha) ? fecha : undefined,
+    fechaCierre: Number.isFinite(cierre) ? cierre : undefined,
     entrega: /^[0-9a-f-]{36}$/i.test(entrega) ? entrega.toLowerCase() : '',
     analizadaExplicita: estadoDeEtiqueta === 'analizada' && payload.sender?.type === 'User',
     respuesta: respuesta ?? undefined,

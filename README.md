@@ -464,8 +464,9 @@ marcador al comentario de GitHub.
 `resuelta` la marca el equipo, que no puede saber si al usuario le ha servido.
 Hasta que llega su confirmación es una propuesta, y la app se lo pregunta:
 
-- **Sí** → `POST /tickets/:id/confirmar`: fija `confirmada_at`, comenta y cierra
-  el issue. Es el cierre real.
+- **Sí** → `POST /tickets/:id/confirmar` registra `confirmada_at` para el cierre
+  vigente, comenta y cierra el issue. La fecha del cierre original y el hilo
+  se conservan.
 - **No** → un mensaje normal por `/responder`: reabre el issue y devuelve la
   incidencia a `revision` (no a `curso`: vuelve a la cola, nadie está con ella).
 
