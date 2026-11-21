@@ -39,6 +39,8 @@ interface PayloadIssue {
     state?: string;
     labels?: Array<{ name?: string }>;
   };
+  label?: { name?: string };
+  sender?: { type?: string };
   comment?: Comentario;
 }
 
@@ -186,7 +188,9 @@ rutas.post('/github', async (c) => {
     return c.json({ ok: true, ignorado: 'primera respuesta ya registrada' });
   }
 
-  const estado = estadoDesdePayload(payload, evento);
+  const enviadaManual = evento === 'issues' && payload.action === 'labeled'
+    && payload.issue?.state === 'open' && payload.label?.name === 'estado:enviada' && payload.sender?.type === 'User';
+  const estado = enviadaManual ? 'enviada' : estadoDesdePayload(payload, evento);
   const respuesta = respuestaDesdePayload(payload, evento);
   if (!estado && !respuesta) return c.json({ ok: true, ignorado: 'sin cambios' });
 
@@ -194,6 +198,7 @@ rutas.post('/github', async (c) => {
   const ticket = await almacen.aplicarEventoDeIssue(numero, {
     estado: estado ?? undefined,
     respuesta: respuesta ?? undefined,
+    enviadaManual,
   });
 
   // Un issue creado a mano en el repo no tiene ticket asociado: no es un error.

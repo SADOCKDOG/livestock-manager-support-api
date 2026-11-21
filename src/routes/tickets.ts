@@ -32,7 +32,7 @@ import {
 } from '../utils/agente';
 import { Almacen } from '../services/storage';
 import { requiereLicencia, requiereSesion } from '../middleware/auth';
-import { limitarTickets } from '../middleware/rateLimit';
+import { limitarTickets, respuestaLimiteTickets } from '../middleware/rateLimit';
 import {
   bloqueContexto,
   desescaparHtml,
@@ -111,24 +111,30 @@ async function agenteResponde(
   const texto = 'valor' in resultado ? resultado.valor : ACUSE_DE_RESERVA;
   const analisis = categoria ? 'fallido' : 'completado';
 
-  let ticket: Ticket | null;
+  const almacen = new Almacen(env.TICKETS_KV);
   try {
-    ticket = await new Almacen(env.TICKETS_KV).guardarPrimeraRespuesta(
+    await almacen.guardarPrimeraRespuesta(
       id, { autor: 'ia', texto, fecha: new Date().toISOString() }, analisis,
     );
   } catch {
     registrarResultadoIA(id, 'primera_respuesta', 'fallido', 'persistencia');
     return;
   }
-  if (!ticket) return;
 
   registrarResultadoIA(id, 'primera_respuesta', analisis, categoria);
   try {
     const comentario = comentarioPrimeraRespuesta(limpiarTexto(texto, 20_000));
     const publicado = await comentarIssue(env, numeroIssue, comentario);
-    const debeEtiquetar = analisis === 'completado' && ticket.estado === 'analizada';
-    if (publicado && (!debeEtiquetar ||
-      await reemplazarEtiquetaDeEstado(env, numeroIssue, 'estado:enviada', 'estado:analizada'))) return;
+    if (publicado) {
+      if (analisis === 'fallido') return;
+      const admiteEtiqueta = await almacen.admiteEtiquetaAnalizada(id).catch(() => null);
+      if (admiteEtiqueta === null) {
+        registrarResultadoIA(id, 'primera_respuesta', 'sincronizacion_omitida', 'ticket_no_visible');
+        return;
+      }
+      if (!admiteEtiqueta ||
+          await reemplazarEtiquetaDeEstado(env, numeroIssue, 'estado:enviada', 'estado:analizada')) return;
+    }
   } catch {
     // El resultado ya está disponible en la app aunque falle la copia en GitHub.
   }
@@ -256,11 +262,20 @@ rutas.post('/', requiereSesion, requiereLicencia, limitarTickets, async (c) => {
   return c.json({ borrador, contexto });
 });
 
+function resumenConfirmacion(ticket: Ticket) {
+  return {
+    ticket_id: ticket.ticket_id,
+    estado: ticket.estado,
+    titulo: ticket.titulo,
+    created_at: ticket.created_at,
+  };
+}
+
 /**
  * Paso 2: confirmar. Aqui si se crea el issue. Se aceptan las ediciones que el
  * usuario haya hecho sobre el borrador, limpiandolas de nuevo.
  */
-rutas.post('/confirm', requiereSesion, requiereLicencia, limitarTickets, async (c) => {
+rutas.post('/confirm', requiereSesion, requiereLicencia, async (c) => {
   const cuerpo = await c.req.json().catch(() => null);
   const ticketId = cuerpo?.ticket_id;
   if (typeof ticketId !== 'string') {
@@ -269,6 +284,17 @@ rutas.post('/confirm', requiereSesion, requiereLicencia, limitarTickets, async (
 
   const usuario = c.get('usuario');
   const almacen = new Almacen(c.env.TICKETS_KV);
+  const confirmado = await almacen.obtenerTicket(ticketId);
+  if (confirmado) {
+    if (confirmado.user_id !== usuario.user_id) return c.json({ error: 'Ese borrador no es tuyo' }, 403);
+    await almacen.indexarTicket(confirmado).catch(() => {
+      registrarResultadoIA(ticketId, 'confirmacion', 'fallido', 'indices');
+    });
+    return c.json(resumenConfirmacion(confirmado));
+  }
+
+  const limite = await respuestaLimiteTickets(c, usuario.user_id);
+  if (limite) return limite;
   const borrador = await almacen.obtenerBorrador(ticketId);
 
   if (!borrador) {
@@ -346,20 +372,23 @@ rutas.post('/confirm', requiereSesion, requiereLicencia, limitarTickets, async (
   };
 
   await almacen.guardarTicket(ticket);
-  await almacen.incrementarContadorDelDia(usuario.user_id);
-  await almacen.borrarBorrador(ticketId);
-
   c.executionCtx.waitUntil(
     agenteResponde(c.env, numeroIssue, { ...borrador, titulo, descripcion, pasos_reproduccion: pasos }, contexto),
   );
 
-  // El numero de issue no se devuelve: el usuario nunca ve GitHub.
-  return c.json({
-    ticket_id: ticket.ticket_id,
-    estado: ticket.estado,
-    titulo: ticket.titulo,
-    created_at: ticket.created_at,
-  });
+  await Promise.all([
+    almacen.indexarTicket(ticket).catch(() => {
+      registrarResultadoIA(ticketId, 'confirmacion', 'fallido', 'indices');
+    }),
+    almacen.incrementarContadorDelDia(usuario.user_id).catch(() => {
+      registrarResultadoIA(ticketId, 'confirmacion', 'fallido', 'cuota');
+    }),
+    almacen.borrarBorrador(ticketId).catch(() => {
+      registrarResultadoIA(ticketId, 'confirmacion', 'fallido', 'limpieza_borrador');
+    }),
+  ]);
+
+  return c.json(resumenConfirmacion(ticket));
 });
 
 /** Listado de incidencias propias. No exige licencia: el historial sigue visible. */

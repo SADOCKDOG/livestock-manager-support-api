@@ -418,13 +418,21 @@ Si se agotan los intentos, `analisis_estado` pasa a `fallido` y el ticket sigue
 `enviada` si el equipo aún no lo ha avanzado. El historial muestra un acuse que
 confirma la recepción y explica que el asistente no pudo analizar la incidencia.
 Tanto la respuesta inicial como el acuse se guardan en KV antes de copiarse en
-GitHub. Los registros de diagnóstico del agente incluyen el identificador del
-ticket, la fase, el resultado y la categoría de error cuando procede.
+GitHub. El Worker guarda ese resultado en una clave independiente de la ficha
+que actualizan los webhooks. Si KV rechaza la escritura, la intenta hasta tres
+veces. Si al cabo de dos minutos el resultado sigue sin estar disponible, el
+historial muestra `fallido` y explica la falta de resultado. Los registros de
+diagnóstico incluyen el identificador del ticket, la fase, el resultado y la
+categoría de error cuando procede.
+
+Un reintento de confirmación devuelve el ticket del mismo usuario si ya es
+visible en KV, incluso si fallaron el índice, el contador o la limpieza del
+borrador después de guardar el ticket.
 
 ### Marcadores
 
-La GitHub App publica con una sola identidad, así que los tres tipos de
-comentario se distinguen por un marcador HTML en la primera línea
+La GitHub App publica con una sola identidad, así que el Worker distingue los
+comentarios con un marcador HTML en la primera línea
 (`src/utils/agente.ts`):
 
 | Marcador | Qué es | Llega a la app |

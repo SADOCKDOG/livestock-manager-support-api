@@ -30,7 +30,8 @@ interface Usuario {
 
 | Clave | Valor | TTL | Descripción |
 |---|---|---|---|
-| `ticket:<ticket_id>` | `Ticket` (JSON) | — | Ticket completo, incluye respuestas del equipo |
+| `ticket:<ticket_id>` | `Ticket` (JSON) | — | Ficha base con estado y mensajes del equipo y del usuario |
+| `analisis:<ticket_id>` | `ResultadoAnalisis` (JSON) | — | Resultado final y primera respuesta automática |
 | `issue:<numero>` | `ticket_id` (texto) | — | Mapeo número de issue GitHub → ticket (para el webhook) |
 | `tickets-usuario:<user_id>` | `string[]` (JSON) | — | Lista de ticket_id del usuario, más reciente primero (máx. 200) |
 | `borrador:<ticket_id>` | `BorradorTicket + user_id` (JSON) | 1800 s (30 min) | Borrador pre-confirmación con el reporte original |
@@ -64,6 +65,11 @@ interface RespuestaTicket {
   cierre?: boolean;
   autor?: 'ia' | 'equipo' | 'usuario';
 }
+
+interface ResultadoAnalisis {
+  analisis_estado: 'completado' | 'fallido';
+  respuesta: RespuestaTicket;
+}
 ```
 
 Los campos añadidos a la ficha son opcionales en KV por compatibilidad con los
@@ -72,11 +78,18 @@ original, la descripción estructurada, la posible causa y el estado de análisi
 si faltan, y `[]` para los pasos ausentes. El listado propio conserva sus campos
 de resumen.
 
-Al confirmar un borrador, `analisis_estado` empieza en `pendiente`. El Worker
-persiste el valor final y la primera respuesta en la misma escritura. Una
-respuesta útil pasa el análisis a `completado` y avanza el ticket a `analizada`
-si todavía está `enviada`. Si el análisis termina en `fallido`, la primera
-respuesta contiene un acuse y se conserva el estado del ticket.
+Al confirmar un borrador, la ficha base guarda `analisis_estado: 'pendiente'`.
+El Worker escribe el resultado y la primera respuesta juntos en
+`analisis:<ticket_id>` y los combina con la ficha al consultar la incidencia.
+Así, los webhooks pueden modificar la ficha sin sobrescribir la primera
+respuesta. Una respuesta útil muestra `completado` y `analizada` si el ticket
+sigue en su estado inicial. La ficha base guarda `enviada_manual: true` si un
+mantenedor elige expresamente volver a `enviada`.
+
+El resultado `fallido` conserva el estado del ticket y aporta un acuse. Si a los
+dos minutos de la creación sigue faltando el resultado, la API deriva
+`fallido` y un acuse fechado al vencer el plazo. Los valores terminales ya
+incluidos en fichas anteriores se siguen leyendo de la propia ficha.
 
 ### Tipo `BorradorTicket`
 

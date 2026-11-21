@@ -5,6 +5,7 @@
  *   usuario:<user_id>         -> Usuario
  *   email:<email>             -> user_id            (para el login)
  *   ticket:<ticket_id>        -> Ticket (incluye las respuestas del equipo)
+ *   analisis:<ticket_id>      -> resultado y primera respuesta automáticos
  *   issue:<numero>            -> ticket_id          (para el webhook)
  *   tickets-usuario:<user_id> -> string[] (ticket_id, mas reciente primero)
  *   borrador:<ticket_id>      -> BorradorTicket     (TTL corto)
@@ -17,6 +18,7 @@
  */
 
 import { RANGO_ESTADO } from '../types';
+import { ACUSE_SIN_RESULTADO } from '../utils/agente';
 import type {
   BorradorTicket,
   EstadoAnalisis,
@@ -28,6 +30,55 @@ import type {
 
 /** El borrador solo tiene que sobrevivir a la confirmacion del usuario. */
 const TTL_BORRADOR_SEGUNDOS = 60 * 30;
+
+// Margen para que termine waitUntil y se propague el resultado de KV.
+const PLAZO_RESULTADO_MS = 120_000;
+const MAX_CLAVES_POR_LECTURA = 100;
+
+interface ResultadoAnalisis {
+  analisis_estado: Exclude<EstadoAnalisis, 'pendiente'>;
+  respuesta: RespuestaTicket;
+}
+
+type TicketBase = Ticket & { enviada_manual?: true };
+
+function incorporarResultado(ticket: TicketBase, resultado: ResultadoAnalisis | null): Ticket {
+  if (ticket.analisis_estado !== 'pendiente') return ticket;
+  if (!resultado) {
+    const limite = Date.parse(ticket.created_at) + PLAZO_RESULTADO_MS;
+    if (!(Date.now() >= limite)) return ticket;
+    resultado = {
+      analisis_estado: 'fallido',
+      respuesta: { autor: 'ia', fecha: new Date(limite).toISOString(), texto: ACUSE_SIN_RESULTADO },
+    };
+  }
+
+  const { analisis_estado, respuesta } = resultado;
+  const respuestas = [...(ticket.respuestas ?? []), respuesta]
+    .sort((a, b) => a.fecha.localeCompare(b.fecha))
+    .slice(-50);
+  return {
+    ...ticket,
+    analisis_estado,
+    estado: analisis_estado === 'completado' && ticket.estado === 'enviada' && !ticket.enviada_manual
+      ? 'analizada'
+      : ticket.estado,
+    updated_at: respuesta.fecha > ticket.updated_at ? respuesta.fecha : ticket.updated_at,
+    respuestas,
+  };
+}
+
+async function reintentarEscritura(escribir: () => Promise<void>): Promise<void> {
+  for (let intento = 1; intento <= 3; intento++) {
+    try {
+      await escribir();
+      return;
+    } catch (error) {
+      if (intento === 3) throw error;
+      await new Promise<void>((resolve) => setTimeout(resolve, 1_100));
+    }
+  }
+}
 
 export class Almacen {
   constructor(private kv: KVNamespace) {}
@@ -103,27 +154,61 @@ export class Almacen {
 
   async guardarTicket(ticket: Ticket): Promise<void> {
     await this.kv.put(`ticket:${ticket.ticket_id}`, JSON.stringify(ticket));
-    if (ticket.github_issue_number !== null) {
-      await this.kv.put(`issue:${ticket.github_issue_number}`, ticket.ticket_id);
-    }
+  }
+
+  async indexarTicket(ticket: Ticket): Promise<void> {
     const clave = `tickets-usuario:${ticket.user_id}`;
-    const lista = (await this.kv.get<string[]>(clave, 'json')) ?? [];
-    if (!lista.includes(ticket.ticket_id)) {
-      lista.unshift(ticket.ticket_id);
-      await this.kv.put(clave, JSON.stringify(lista.slice(0, 200)));
-    }
+    await reintentarEscritura(async () => {
+      if (ticket.github_issue_number !== null) {
+        const indiceIssue = `issue:${ticket.github_issue_number}`;
+        if ((await this.kv.get(indiceIssue, 'text')) !== ticket.ticket_id) {
+          await this.kv.put(indiceIssue, ticket.ticket_id);
+        }
+      }
+      const lista = (await this.kv.get<string[]>(clave, 'json')) ?? [];
+      if (!lista.includes(ticket.ticket_id)) {
+        lista.unshift(ticket.ticket_id);
+        await this.kv.put(clave, JSON.stringify(lista.slice(0, 200)));
+      }
+    });
+  }
+
+  private obtenerTicketBase(ticketId: string): Promise<TicketBase | null> {
+    return this.kv.get<TicketBase>(`ticket:${ticketId}`, 'json');
+  }
+
+  private async agregarResultadoAnalisis(ticket: TicketBase): Promise<Ticket> {
+    if (ticket.analisis_estado !== 'pendiente') return ticket;
+    const resultado = await this.kv.get<ResultadoAnalisis>(`analisis:${ticket.ticket_id}`, 'json').catch(() => null);
+    return incorporarResultado(ticket, resultado);
+  }
+
+  async admiteEtiquetaAnalizada(ticketId: string): Promise<boolean | null> {
+    const ticket = await this.obtenerTicketBase(ticketId);
+    return ticket ? ticket.estado === 'enviada' && !ticket.enviada_manual : null;
   }
 
   async obtenerTicket(ticketId: string): Promise<Ticket | null> {
-    return this.kv.get<Ticket>(`ticket:${ticketId}`, 'json');
+    const ticket = await this.obtenerTicketBase(ticketId);
+    return ticket && this.agregarResultadoAnalisis(ticket);
   }
 
   async listarTicketsDeUsuario(userId: string, limite = 50): Promise<Ticket[]> {
     const ids = (await this.kv.get<string[]>(`tickets-usuario:${userId}`, 'json')) ?? [];
-    const tickets = await Promise.all(
-      ids.slice(0, limite).map((id) => this.obtenerTicket(id)),
+    const tickets = (await Promise.all(ids.slice(0, limite).map(id => this.obtenerTicketBase(id))))
+      .filter((ticket): ticket is TicketBase => ticket !== null);
+    const clavesAnalisis = tickets.filter(ticket => ticket.analisis_estado === 'pendiente')
+      .map(ticket => `analisis:${ticket.ticket_id}`);
+    const resultados = await Promise.all(
+      Array.from({ length: Math.ceil(clavesAnalisis.length / MAX_CLAVES_POR_LECTURA) }, (_, i) => {
+        const inicio = i * MAX_CLAVES_POR_LECTURA;
+        const lote = clavesAnalisis.slice(inicio, inicio + MAX_CLAVES_POR_LECTURA);
+        return this.kv.get<ResultadoAnalisis>(lote, 'json')
+          .catch(() => new Map<string, ResultadoAnalisis | null>());
+      }),
     );
-    return tickets.filter((t): t is Ticket => t !== null);
+    const porClave = new Map(resultados.flatMap(lote => [...lote]));
+    return tickets.map(ticket => incorporarResultado(ticket, porClave.get(`analisis:${ticket.ticket_id}`) ?? null));
   }
 
   /**
@@ -139,22 +224,19 @@ export class Almacen {
    */
   async aplicarEventoDeIssue(
     numeroIssue: number,
-    cambios: { estado?: EstadoTicket; respuesta?: RespuestaTicket },
+    cambios: { estado?: EstadoTicket; respuesta?: RespuestaTicket; enviadaManual?: boolean },
   ): Promise<Ticket | null> {
     const ticketId = await this.kv.get(`issue:${numeroIssue}`, 'text');
     if (!ticketId) return null;
-    const ticket = await this.obtenerTicket(ticketId);
+    const ticket = await this.obtenerTicketBase(ticketId);
     if (!ticket) return null;
 
-    // 'analizada' lo pone el agente de IA, que responde a los pocos segundos
-    // de crearse la incidencia. Los eventos de GitHub no llegan ordenados: si
-    // el mantenedor ya la habia movido a mano, aplicarlo tal cual la haria
-    // retroceder y el usuario veria «nadie la ha mirado» despues de haber
-    // hablado con una persona. Solo se protege de esto el estado automatico;
-    // lo que decide una persona manda siempre, incluso hacia atras.
-    const retrocedeElAgente =
+    // En tickets nuevos, la clave de análisis decide «analizada». Para los
+    // anteriores, el eco de GitHub no debe deshacer un avance del equipo.
+    const ignorarEstadoAutomatico =
       cambios.estado === 'analizada' &&
-      RANGO_ESTADO[ticket.estado] > RANGO_ESTADO.analizada;
+      (ticket.analisis_estado === 'pendiente' || RANGO_ESTADO[ticket.estado] > RANGO_ESTADO.analizada);
+    const fijaEnviada = cambios.enviadaManual && !ticket.enviada_manual;
 
     // Un evento que no aporta nada no debe escribir. KV no tiene escrituras
     // condicionales y sus lecturas van con retraso, asi que este metodo lee,
@@ -167,10 +249,13 @@ export class Almacen {
     // nueva, no hay nada que guardar.
     const sinCambios =
       !cambios.respuesta &&
-      (!cambios.estado || retrocedeElAgente || cambios.estado === ticket.estado);
-    if (sinCambios) return ticket;
+      !fijaEnviada &&
+      (!cambios.estado || ignorarEstadoAutomatico || cambios.estado === ticket.estado);
+    if (sinCambios) return this.agregarResultadoAnalisis(ticket);
 
-    if (cambios.estado && !retrocedeElAgente) {
+    if (fijaEnviada) ticket.enviada_manual = true;
+
+    if (cambios.estado && !ignorarEstadoAutomatico) {
       ticket.estado = cambios.estado;
       // La fecha de cierre se fija la primera vez y no se toca despues: si el
       // mantenedor reabre y vuelve a cerrar, interesa cuando quedo resuelta.
@@ -195,7 +280,7 @@ export class Almacen {
 
     ticket.updated_at = new Date().toISOString();
     await this.kv.put(`ticket:${ticketId}`, JSON.stringify(ticket));
-    return ticket;
+    return this.agregarResultadoAnalisis(ticket);
   }
 
   /**
@@ -208,11 +293,10 @@ export class Almacen {
   async anadirRespuesta(
     ticketId: string,
     respuesta: RespuestaTicket | null,
-    cambios: { estado?: EstadoTicket; confirmada?: boolean; analisis?: Exclude<EstadoAnalisis, 'pendiente'> } = {},
+    cambios: { estado?: EstadoTicket; confirmada?: boolean } = {},
   ): Promise<Ticket | null> {
-    const ticket = await this.obtenerTicket(ticketId);
+    const ticket = await this.obtenerTicketBase(ticketId);
     if (!ticket) return null;
-    if (cambios.analisis && ticket.analisis_estado !== 'pendiente') return null;
     if (respuesta) {
       const respuestas = ticket.respuestas ?? [];
       respuestas.push(respuesta);
@@ -232,31 +316,19 @@ export class Almacen {
       ticket.confirmada_at = new Date().toISOString();
       if (!ticket.cerrada_at) ticket.cerrada_at = ticket.confirmada_at;
     }
-    if (cambios.analisis) {
-      ticket.analisis_estado = cambios.analisis;
-      if (cambios.analisis === 'completado' && ticket.estado === 'enviada') {
-        ticket.estado = 'analizada';
-      }
-    }
     ticket.updated_at = new Date().toISOString();
     await this.kv.put('ticket:' + ticketId, JSON.stringify(ticket));
-    return ticket;
+    return this.agregarResultadoAnalisis(ticket);
   }
 
   async guardarPrimeraRespuesta(
     ticketId: string,
     respuesta: RespuestaTicket,
-    analisis: Exclude<EstadoAnalisis, 'pendiente'>,
-  ): Promise<Ticket | null> {
-    try {
-      return await this.anadirRespuesta(ticketId, respuesta, { analisis });
-    } catch (error) {
-      // Una respuesta inmediata puede coincidir con el límite de KV de una
-      // escritura por segundo y clave. Releer el ticket antes de reintentar.
-      if (!(error instanceof Error) || !/\b429\b/.test(error.message)) throw error;
-      await new Promise<void>((resolve) => setTimeout(resolve, 1_100));
-      return this.anadirRespuesta(ticketId, respuesta, { analisis });
-    }
+    analisis_estado: ResultadoAnalisis['analisis_estado'],
+  ): Promise<void> {
+    const resultado: ResultadoAnalisis = { analisis_estado, respuesta };
+    // Los webhooks y el análisis escriben en claves independientes.
+    await reintentarEscritura(() => this.kv.put(`analisis:${ticketId}`, JSON.stringify(resultado)));
   }
 
   /**

@@ -41,6 +41,10 @@ const ENCABEZADO =
 export const ACUSE_DE_RESERVA =
   'Hemos recibido tu incidencia. El asistente no ha podido analizarla automáticamente. El equipo la revisará y te responderá por aquí.';
 
+/** Acuse cuando no hay un resultado persistido una vez vencido el plazo. */
+export const ACUSE_SIN_RESULTADO =
+  'Hemos recibido tu incidencia. El resultado del análisis automático no está disponible. El equipo la revisará y te responderá por aquí.';
+
 /** Cuerpo del comentario listo para publicar. */
 export function comentarioDelAgente(texto: string): string {
   return [MARCADOR_AGENTE, ENCABEZADO, '', texto].join('\n');

@@ -29,7 +29,7 @@ const MAX_INTENTOS = 2;
 // Dos intentos dejan margen para persistir la primera respuesta en waitUntil.
 const TIMEOUT_INFERENCIA_MS = 10_000;
 
-type FaseIA = 'borrador' | 'primera_respuesta' | 'seguimiento';
+type FaseIA = 'borrador' | 'confirmacion' | 'primera_respuesta' | 'seguimiento';
 type CategoriaIA =
   | 'timeout'
   | 'proveedor_no_disponible'
@@ -50,8 +50,9 @@ class ErrorDeIA extends Error {
 export function registrarResultadoIA(
   ticketId: string,
   fase: FaseIA,
-  resultado: 'completado' | 'fallido' | 'reintento' | 'reserva',
-  categoria?: CategoriaIA | 'github' | 'persistencia' | 'interno',
+  resultado: 'completado' | 'fallido' | 'reintento' | 'reserva' | 'sincronizacion_omitida',
+  categoria?: CategoriaIA | 'github' | 'persistencia' | 'interno' | 'ticket_no_visible'
+    | 'indices' | 'cuota' | 'limpieza_borrador',
 ): void {
   const datos = { ticket_id: ticketId, fase, resultado, ...(categoria && { categoria }) };
   if (categoria) console.warn('[soporte-ia]', datos);

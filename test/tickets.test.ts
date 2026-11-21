@@ -77,25 +77,51 @@ async function escenario(t: TestContext, opciones: {
   ejecutarIA?: (senal?: AbortSignal) => Promise<unknown>;
   rechazarIssue?: boolean;
   rechazarComentario?: boolean;
-  limitarPrimeraEscritura?: boolean;
+  fallosAnalisis?: number;
+  errorAnalisis?: string;
+  fallarConfirmacion?: 'contador' | 'borrador' | 'indice';
+  maximoTickets?: string;
+  antesDeGuardarAnalisis?: () => Promise<void>;
 } = {}) {
   const valores = new Map<string, string>();
   const pendientes: Promise<unknown>[] = [];
-  let escrituraRechazada = false;
+  let fallosAnalisis = opciones.fallosAnalisis ?? 0;
+  let confirmacionRechazada = false;
   const kv = {
-    async get(clave: string, tipo?: string) {
-      const valor = valores.get(clave);
-      if (valor === undefined) return null;
-      return tipo === 'json' ? JSON.parse(valor) : valor;
+    async get(clave: string | string[], tipo?: string) {
+      function leer(id: string) {
+        const valor = valores.get(id);
+        if (valor === undefined) return null;
+        return tipo === 'json' ? JSON.parse(valor) : valor;
+      }
+      return Array.isArray(clave) ? new Map(clave.map(id => [id, leer(id)])) : leer(clave);
     },
     async put(clave: string, valor: string) {
-      if (opciones.limitarPrimeraEscritura && !escrituraRechazada && clave.startsWith('ticket:') && valores.has(clave)) {
-        escrituraRechazada = true;
-        throw new Error('KV PUT failed: 429 Too Many Requests');
+      const esAnalisis = clave.startsWith('analisis:') || (clave.startsWith('ticket:') &&
+        ['completado', 'fallido'].includes(JSON.parse(valor).analisis_estado));
+      if (esAnalisis) {
+        await opciones.antesDeGuardarAnalisis?.();
+        if (fallosAnalisis > 0) {
+          fallosAnalisis--;
+          throw new Error(opciones.errorAnalisis ?? 'KV PUT failed: 429 Too Many Requests');
+        }
+      }
+      if (!confirmacionRechazada && (
+        (opciones.fallarConfirmacion === 'contador' && clave.startsWith('ratelimit:')) ||
+        (opciones.fallarConfirmacion === 'indice' && clave.startsWith('tickets-usuario:'))
+      )) {
+        confirmacionRechazada = true;
+        throw new Error('KV PUT failed: 503 Service unavailable');
       }
       valores.set(clave, valor);
     },
-    async delete(clave: string) { valores.delete(clave); },
+    async delete(clave: string) {
+      if (opciones.fallarConfirmacion === 'borrador' && !confirmacionRechazada && clave.startsWith('borrador:')) {
+        confirmacionRechazada = true;
+        throw new Error('KV DELETE failed: 503 Service unavailable');
+      }
+      valores.delete(clave);
+    },
   };
   await kv.put(`usuario:${userId}`, JSON.stringify({
     user_id: userId,
@@ -135,7 +161,7 @@ async function escenario(t: TestContext, opciones: {
   const env = {
     TICKETS_KV: kv as unknown as Env['TICKETS_KV'],
     AI: { run: llamarIA } as unknown as Env['AI'],
-    MAX_TICKETS_PER_DAY: '5',
+    MAX_TICKETS_PER_DAY: opciones.maximoTickets ?? '5',
     JWT_SECRET: secreto,
     GITHUB_APP_ID: '1',
     GITHUB_APP_INSTALLATION_ID: '1',
@@ -163,12 +189,16 @@ async function escenario(t: TestContext, opciones: {
     return JSON.parse(String(creacion.arguments[1]?.body));
   }
 
-  async function enviarWebhook(cuerpo: string | null) {
-    const crudo = JSON.stringify({
+  function enviarWebhook(cuerpo: string | null, tipoAutor = 'Bot') {
+    return enviarEventoGitHub(cuerpo === null ? 'issues' : 'issue_comment', {
       action: cuerpo === null ? 'opened' : 'created',
       issue: { number: 123, state: 'open', labels: [{ name: 'estado:enviada' }] },
-      ...(cuerpo !== null && { comment: { user: { type: 'Bot' }, body: cuerpo } }),
+      ...(cuerpo !== null && { comment: { user: { type: tipoAutor }, body: cuerpo } }),
     });
+  }
+
+  async function enviarEventoGitHub(evento: string, datos: Record<string, unknown>) {
+    const crudo = JSON.stringify(datos);
     const clave = await crypto.subtle.importKey(
       'raw', new TextEncoder().encode(secreto), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
     );
@@ -177,7 +207,7 @@ async function escenario(t: TestContext, opciones: {
       method: 'POST',
       body: crudo,
       headers: {
-        'X-GitHub-Event': cuerpo === null ? 'issues' : 'issue_comment',
+        'X-GitHub-Event': evento,
         'X-Hub-Signature-256': 'sha256=' + Buffer.from(firma).toString('hex'),
       },
     }, env);
@@ -196,7 +226,10 @@ async function escenario(t: TestContext, opciones: {
     return respuesta.json() as Promise<Ticket>;
   }
 
-  return { solicitar, kv, valores, llamarIA, github, issueCreado, crearBorrador, detalle, enviarWebhook, pendientes };
+  return {
+    solicitar, kv, valores, llamarIA, github, issueCreado, crearBorrador, detalle, enviarWebhook, enviarEventoGitHub,
+    pendientes,
+  };
 }
 
 test('POST /tickets conserva el reporte íntegro en el borrador del servidor', async (t) => {
@@ -524,7 +557,7 @@ test('el análisis terminado no hace retroceder un ticket atendido por el equipo
 test('el límite temporal de una escritura de KV no deja el análisis de reserva pendiente', async (t) => {
   const { crearBorrador, solicitar, detalle, pendientes } = await escenario(t, {
     async ejecutarIA() { return { response: '' }; },
-    limitarPrimeraEscritura: true,
+    fallosAnalisis: 1,
   });
   const id = await crearBorrador();
   assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
@@ -542,3 +575,171 @@ test('el fallo de GitHub al crear el issue devuelve 502 sin registrar su cuerpo'
   assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 502);
   logs.verificarPrivacidad();
 });
+
+test('un webhook de etiqueta con una lectura anterior al análisis conserva la primera respuesta', async (t) => {
+  const resultado = Promise.withResolvers<unknown>();
+  t.after(() => resultado.resolve({ response: JSON.stringify(datosRespuesta) }));
+  const { crearBorrador, solicitar, detalle, enviarEventoGitHub, kv, pendientes } = await escenario(t, {
+    ejecutarIA: () => resultado.promise,
+  });
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  const fotografia = await kv.get(`ticket:${id}`, 'json');
+  resultado.resolve({ response: JSON.stringify(datosRespuesta) });
+  await Promise.all(pendientes);
+  assert.equal((await detalle(id)).analisis_estado, 'completado');
+
+  const leer = kv.get;
+  let lecturaObsoleta = true;
+  t.mock.method(kv, 'get', async (clave: string | string[], tipo?: string) => {
+    if (clave === `ticket:${id}` && lecturaObsoleta) {
+      lecturaObsoleta = false;
+      return structuredClone(fotografia);
+    }
+    return leer(clave, tipo);
+  });
+  const respuesta = await enviarEventoGitHub('issues', {
+    action: 'labeled',
+    issue: { number: 123, state: 'open', labels: [{ name: 'estado:analizada' }] },
+    label: { name: 'estado:analizada' },
+    sender: { type: 'Bot' },
+  });
+  assert.equal(respuesta.status, 200);
+  const ticket = await detalle(id);
+  assert.equal(ticket.estado, 'analizada');
+  assert.equal(ticket.analisis_estado, 'completado');
+  assert.equal(ticket.respuestas?.length, 1);
+});
+
+test('una etiqueta humana puede devolver a enviada un ticket cuyo análisis terminó', async (t) => {
+  const { crearBorrador, solicitar, detalle, enviarEventoGitHub, pendientes } = await escenario(t);
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  assert.equal((await detalle(id)).estado, 'analizada');
+  const evento = await enviarEventoGitHub('issues', {
+    action: 'labeled',
+    issue: { number: 123, state: 'open', labels: [{ name: 'estado:enviada' }] },
+    label: { name: 'estado:enviada' },
+    sender: { type: 'User' },
+  });
+  assert.equal(evento.status, 200);
+  const ticket = await detalle(id);
+  assert.equal(ticket.estado, 'enviada');
+  assert.equal(ticket.analisis_estado, 'completado');
+  assert.equal(ticket.respuestas?.length, 1);
+});
+
+test('una escritura de análisis retrasada conserva el mensaje y el estado del equipo', async (t) => {
+  const escrituraAlcanzada = Promise.withResolvers<void>();
+  const permitirEscritura = Promise.withResolvers<void>();
+  t.after(() => permitirEscritura.resolve());
+  const { crearBorrador, solicitar, detalle, enviarWebhook, pendientes } = await escenario(t, {
+    async antesDeGuardarAnalisis() {
+      escrituraAlcanzada.resolve();
+      await permitirEscritura.promise;
+    },
+  });
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await escrituraAlcanzada.promise;
+  const comentario = 'El equipo está intentando reproducir el fallo.';
+  assert.equal((await enviarWebhook(comentario, 'User')).status, 200);
+  permitirEscritura.resolve();
+  await Promise.all(pendientes);
+  const ticket = await detalle(id);
+  assert.equal(ticket.estado, 'revision');
+  assert.equal(ticket.analisis_estado, 'completado');
+  assert.equal(ticket.respuestas?.length, 2);
+  assert.ok(ticket.respuestas?.some(respuesta => respuesta.autor === 'equipo' && respuesta.texto === comentario));
+  assert.ok(ticket.respuestas?.some(respuesta => respuesta.autor === 'ia'));
+});
+
+test('dos rechazos consecutivos de KV permiten guardar el resultado en el tercer intento', async (t) => {
+  const { crearBorrador, solicitar, detalle, pendientes } = await escenario(t, { fallosAnalisis: 2 });
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  const ticket = await detalle(id);
+  assert.equal(ticket.analisis_estado, 'completado');
+  assert.equal(ticket.respuestas?.length, 1);
+});
+
+test('si KV sigue rechazando la escritura, el plazo vencido explica que falta el resultado', async (t) => {
+  const logs = capturarLogs(t);
+  const { crearBorrador, solicitar, detalle, pendientes } = await escenario(t, {
+    fallosAnalisis: Infinity,
+    errorAnalisis: `KV PUT failed: 503 Service unavailable ${detallePrivado} ${credencialPrivada}`,
+  });
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  assert.equal((await detalle(id)).analisis_estado, 'pendiente');
+  const futuro = Date.now() + 121_000;
+  t.mock.method(Date, 'now', () => futuro);
+  const ticket = await detalle(id);
+  assert.equal(ticket.estado, 'enviada');
+  assert.equal(ticket.analisis_estado, 'fallido');
+  assert.match(ticket.respuestas?.[0]?.texto ?? '', /resultado del análisis automático no está disponible/i);
+  const listado = await (await solicitar('/tickets')).json();
+  assert.equal(listado.tickets[0].respuestas, 1);
+  assert.ok(logs.eventos().some((evento) => (
+    JSON.stringify(evento) === JSON.stringify({
+      ticket_id: id, fase: 'primera_respuesta', resultado: 'fallido', categoria: 'persistencia',
+    })
+  )));
+  logs.verificarPrivacidad();
+});
+
+test('el resultado se guarda aunque la primera lectura del ticket todavía no lo vea', async (t) => {
+  const logs = capturarLogs(t);
+  const resultado = Promise.withResolvers<unknown>();
+  t.after(() => resultado.resolve({ response: JSON.stringify(datosRespuesta) }));
+  const { crearBorrador, solicitar, detalle, kv, pendientes } = await escenario(t, {
+    ejecutarIA: () => resultado.promise,
+  });
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  const leer = kv.get;
+  let noVisible = true;
+  t.mock.method(kv, 'get', async (clave: string | string[], tipo?: string) => {
+    if (clave === `ticket:${id}` && noVisible) {
+      noVisible = false;
+      return null;
+    }
+    return leer(clave, tipo);
+  });
+  resultado.resolve({ response: JSON.stringify(datosRespuesta) });
+  await Promise.all(pendientes);
+  assert.equal((await detalle(id)).analisis_estado, 'completado');
+  assert.ok(logs.eventos().some((evento) => (
+    JSON.stringify(evento) === JSON.stringify({
+      ticket_id: id, fase: 'primera_respuesta', resultado: 'sincronizacion_omitida', categoria: 'ticket_no_visible',
+    })
+  )));
+});
+
+for (const fallo of ['contador', 'borrador', 'indice'] as const) {
+  test(`la confirmación recupera el mismo ticket y ejecuta el análisis si falla el ${fallo}`, async (t) => {
+    const logs = capturarLogs(t);
+    const { crearBorrador, solicitar, detalle, pendientes, github } = await escenario(t, {
+      fallarConfirmacion: fallo, maximoTickets: '1',
+    });
+    const id = await crearBorrador();
+    const confirmacion = await solicitar('/tickets/confirm', { ticket_id: id });
+    assert.equal(confirmacion.status, 200);
+    const creado = await confirmacion.json();
+    assert.equal(creado.ticket_id, id);
+    const reintento = await solicitar('/tickets/confirm', { ticket_id: id });
+    assert.equal(reintento.status, 200);
+    assert.equal((await reintento.json()).ticket_id, id);
+    await Promise.all(pendientes);
+    const ticket = await detalle(id);
+    assert.equal(ticket.analisis_estado, 'completado');
+    assert.equal(ticket.respuestas?.length, 1);
+    assert.equal(github.mock.calls.filter(({ arguments: [url] }) => String(url).endsWith('/issues')).length, 1);
+    const listado = await (await solicitar('/tickets')).json();
+    assert.equal(listado.tickets[0].ticket_id, id);
+    logs.verificarPrivacidad();
+  });
+}
