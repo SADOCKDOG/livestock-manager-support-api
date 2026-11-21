@@ -206,7 +206,14 @@ rutas.post('/', requiereSesion, requiereLicencia, limitarTickets, async (c) => {
     return c.json({ error: 'Falta la descripcion de la incidencia' }, 400);
   }
 
-  const descripcion = limpiarTexto(cuerpo.descripcion, LIMITES.descripcion);
+  const descripcionOriginal = cuerpo.descripcion;
+  if (descripcionOriginal.length > LIMITES.descripcion) {
+    return c.json({
+      error: `La descripción original supera el límite de ${LIMITES.descripcion} unidades UTF-16`,
+    }, 400);
+  }
+
+  const descripcion = limpiarTexto(descripcionOriginal, LIMITES.descripcion);
   if (descripcion.length < 10) {
     return c.json({ error: 'Describe el problema con algo mas de detalle' }, 400);
   }
@@ -228,7 +235,7 @@ rutas.post('/', requiereSesion, requiereLicencia, limitarTickets, async (c) => {
   );
 
   const almacen = new Almacen(c.env.TICKETS_KV);
-  await almacen.guardarBorrador(borrador, usuario.user_id);
+  await almacen.guardarBorrador({ ...borrador, descripcion_original: descripcionOriginal }, usuario.user_id);
 
   return c.json({ borrador, contexto });
 });
@@ -309,6 +316,11 @@ rutas.post('/confirm', requiereSesion, requiereLicencia, limitarTickets, async (
     estado: 'enviada',
     titulo,
     severidad,
+    descripcion_original: borrador.descripcion_original,
+    descripcion,
+    pasos_reproduccion: pasos,
+    posible_causa: borrador.posible_causa,
+    analisis_estado: 'pendiente',
     created_at: ahora,
     updated_at: ahora,
   };
@@ -506,6 +518,11 @@ rutas.get('/:id', requiereSesion, async (c) => {
     titulo: ticket.titulo,
     estado: ticket.estado,
     severidad: ticket.severidad,
+    descripcion_original: ticket.descripcion_original ?? null,
+    descripcion: ticket.descripcion ?? null,
+    pasos_reproduccion: ticket.pasos_reproduccion ?? [],
+    posible_causa: ticket.posible_causa ?? null,
+    analisis_estado: ticket.analisis_estado ?? null,
     created_at: ticket.created_at,
     updated_at: ticket.updated_at,
     cerrada_at: ticket.cerrada_at ?? null,

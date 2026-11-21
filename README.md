@@ -128,8 +128,9 @@ npm run typecheck
 npm test
 ```
 
-Las pruebas usan `node --test` con el borrado de tipos nativo de Node (>= 22):
-no hacen falta dependencias ni compilación previa.
+Las pruebas usan `node --test` con Node 22.18 o posterior. Tras `npm ci`, se
+ejecutan sin compilar previamente el Worker. Las pruebas de contrato de
+tickets simulan KV, Workers AI y GitHub de forma local.
 
 ### 7. Despliegue
 
@@ -151,7 +152,7 @@ En el repo de soporte dedicado: `Settings → Webhooks → Add webhook`
 | `POST` | `/tickets` | JWT + licencia activa | Estructura el reporte con IA y devuelve un borrador |
 | `POST` | `/tickets/confirm` | JWT + licencia activa | Crea el issue en GitHub y lanza el agente |
 | `GET` | `/tickets` | JWT | Listado propio, con estado y número de respuestas |
-| `GET` | `/tickets/:id` | JWT | Detalle con el hilo completo |
+| `GET` | `/tickets/:id` | JWT | Reporte original, ficha confirmada y conversación de una incidencia propia |
 | `POST` | `/tickets/:id/responder` | JWT | Mensaje del usuario en una incidencia abierta |
 | `POST` | `/tickets/:id/confirmar` | JWT | El usuario acepta la resolución y se cierra el issue |
 | `POST` | `/auth/verify-purchase` | No | Verifica la compra y devuelve el JWT de sesión. El campo `plataforma` decide contra quién: `android` → Google Play, `windows` → Microsoft Store |
@@ -163,6 +164,27 @@ En el repo de soporte dedicado: `Settings → Webhooks → Add webhook`
 
 Las rutas de lectura y de mensaje **no exigen licencia activa**, a propósito: quien
 ya abrió una incidencia puede seguir hablando de ella aunque su licencia caduque.
+
+### Contenido de la incidencia
+
+`POST /tickets` acepta hasta 4.000 unidades UTF-16 en `descripcion`, medidas antes
+de limpiar el texto. Si se supera el límite, devuelve HTTP 400 con un mensaje de
+validación. El Worker guarda el texto recibido íntegro como `descripcion_original`
+en el borrador temporal. Para la IA usa una copia con la limpieza y el límite
+existentes.
+
+`POST /tickets/confirm` copia `descripcion_original` del borrador asociado al
+usuario e ignora el campo homónimo del cliente. Guarda también el título, la
+descripción y los pasos confirmados, la severidad del borrador, la posible causa
+sugerida por la IA y el estado de análisis inicial `pendiente`.
+
+`GET /tickets/:id` devuelve `descripcion_original` íntegra y los campos
+`descripcion`, `pasos_reproduccion`, `severidad`, `posible_causa`, `analisis_estado`
+y `respuestas`. El cliente debe renderizar el texto como texto plano. Si el
+registro anterior carece de `descripcion_original`, el detalle devuelve `null`.
+`descripcion`, `posible_causa` y `analisis_estado` también devuelven `null` si faltan,
+y los pasos ausentes se devuelven como `[]`. `GET /tickets` mantiene el resumen
+con el número y la fecha de la última respuesta ajena.
 
 ## Identidad del usuario
 

@@ -33,7 +33,7 @@ interface Usuario {
 | `ticket:<ticket_id>` | `Ticket` (JSON) | — | Ticket completo, incluye respuestas del equipo |
 | `issue:<numero>` | `ticket_id` (texto) | — | Mapeo número de issue GitHub → ticket (para el webhook) |
 | `tickets-usuario:<user_id>` | `string[]` (JSON) | — | Lista de ticket_id del usuario, más reciente primero (máx. 200) |
-| `borrador:<ticket_id>` | `BorradorTicket + user_id` (JSON) | 1800 s (30 min) | Borrador pre-confirmación del usuario |
+| `borrador:<ticket_id>` | `BorradorTicket + user_id` (JSON) | 1800 s (30 min) | Borrador pre-confirmación con el reporte original |
 | `reabiertas:<ticket_id>` | `number` (texto) | — | Cuántas veces el usuario ha reabierto desde `resuelta` |
 
 ### Tipo `Ticket`
@@ -46,6 +46,11 @@ interface Ticket {
   estado: 'enviada' | 'analizada' | 'revision' | 'curso' | 'resuelta';
   titulo: string;
   severidad: 'alta' | 'media' | 'baja';
+  descripcion_original?: string;  // texto íntegro recibido en POST /tickets
+  descripcion?: string;           // descripción estructurada confirmada
+  pasos_reproduccion?: string[];  // pasos confirmados
+  posible_causa?: string;         // hipótesis opcional de la IA
+  analisis_estado?: 'pendiente' | 'completado' | 'fallido';
   created_at: string;   // ISO 8601
   updated_at: string;   // ISO 8601
   respuestas?: RespuestaTicket[];  // más antigua → más reciente (máx. 50)
@@ -61,6 +66,12 @@ interface RespuestaTicket {
 }
 ```
 
+Los campos añadidos a la ficha son opcionales en KV por compatibilidad con los
+registros anteriores. `GET /tickets/:id` devuelve `null` para la descripción
+original, la descripción estructurada, la posible causa y el estado de análisis
+si faltan, y `[]` para los pasos ausentes. El listado propio conserva sus campos
+de resumen.
+
 ### Tipo `BorradorTicket`
 
 ```typescript
@@ -71,8 +82,14 @@ interface BorradorTicket {
   pasos_reproduccion: string[];
   severidad: 'alta' | 'media' | 'baja';
   posible_causa?: string;   // hipótesis técnica de la IA, nunca código
+  descripcion_original?: string; // añadido al persistir, ausente en borradores antiguos
 }
 ```
+
+El servidor guarda `descripcion_original` como texto plano, con un máximo de
+4.000 unidades UTF-16 en `POST /tickets`. Al confirmar un borrador propio, copia
+el valor de KV al ticket. La respuesta inicial del borrador contiene la versión
+estructurada para revisión.
 
 ## Claves de rate limiting
 
@@ -119,15 +136,16 @@ interface BorradorTicket {
   "ticket_id": "tic-550e8400-e29b-41d4-a716-446655440000",
   "github_issue_number": 42,
   "user_id": "a1b2c3d4",
-  "estado": "analizada",
+  "estado": "enviada",
   "titulo": "La pantalla de pesajes no guarda",
   "severidad": "alta",
+  "descripcion_original": "Introduzco el peso y pulso Guardar.\nLa pantalla se queda abierta.",
+  "descripcion": "La pantalla de pesajes no guarda el peso introducido.",
+  "pasos_reproduccion": ["Introducir un peso", "Pulsar Guardar"],
+  "analisis_estado": "pendiente",
   "created_at": "2026-10-15T09:30:00.000Z",
-  "updated_at": "2026-10-15T10:15:00.000Z",
-  "respuestas": [
-    { "fecha": "2026-10-15T09:45:00.000Z", "texto": "...", "autor": "ia" },
-    { "fecha": "2026-10-15T10:15:00.000Z", "texto": "...", "autor": "equipo" }
-  ],
+  "updated_at": "2026-10-15T09:30:00.000Z",
+  "respuestas": [],
   "cerrada_at": null,
   "confirmada_at": null
 }
@@ -144,7 +162,7 @@ a1b2c3d4
 ["tic-550e8400...", "tic-11111111..."]
 
 // borrador:<ticket_id>   (JSON)
-{ "ticket_id": "...", "titulo": "...", "descripcion": "...", "pasos_reproduccion": [], "severidad": "media" }
+{ "ticket_id": "...", "user_id": "a1b2c3d4", "titulo": "...", "descripcion": "...", "descripcion_original": "...", "pasos_reproduccion": [], "severidad": "media" }
 ```
 
 ## Cómo se usa desde el código

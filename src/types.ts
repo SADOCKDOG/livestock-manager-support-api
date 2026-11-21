@@ -62,6 +62,8 @@ export const RANGO_ESTADO: Record<EstadoTicket, number> = {
 
 export type Severidad = 'alta' | 'media' | 'baja';
 
+export type EstadoAnalisis = 'pendiente' | 'completado' | 'fallido';
+
 /** Plataforma de origen: determina como se verifica la licencia. */
 export type Plataforma = 'android' | 'web' | 'windows';
 
@@ -96,6 +98,13 @@ export interface Ticket {
   estado: EstadoTicket;
   titulo: string;
   severidad: Severidad;
+  // La ficha ampliada puede faltar en los registros antiguos.
+  /** Texto original sin transformar. El cliente debe renderizarlo como texto plano. */
+  descripcion_original?: string;
+  descripcion?: string;
+  pasos_reproduccion?: string[];
+  posible_causa?: string;
+  analisis_estado?: EstadoAnalisis;
   created_at: string;
   updated_at: string;
   /**
@@ -148,6 +157,8 @@ export interface BorradorTicket {
   severidad: Severidad;
   /** Hipotesis tecnica de la IA. Va como comentario, nunca como codigo. */
   posible_causa?: string;
+  /** Texto del POST original, añadido por el servidor solo al guardar en KV. */
+  descripcion_original?: string;
 }
 
 /** Contexto del dispositivo que acompana al reporte. */
