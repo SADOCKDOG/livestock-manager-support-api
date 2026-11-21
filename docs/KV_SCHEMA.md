@@ -32,6 +32,7 @@ interface Usuario {
 |---|---|---|---|
 | `ticket:<ticket_id>` | `Ticket` (JSON) | — | Ficha base con estado y mensajes del equipo y del usuario |
 | `analisis:<ticket_id>` | `ResultadoAnalisis` (JSON) | — | Resultado final y primera respuesta automática |
+| `analisis-reserva:<ticket_id>` | `ResultadoAnalisis` (JSON) | — | Acuse persistente y `fallido` cuando falta el resultado principal |
 | `issue:<numero>` | `ticket_id` (texto) | — | Mapeo número de issue GitHub → ticket (para el webhook) |
 | `tickets-usuario:<user_id>` | `string[]` (JSON) | — | Lista de ticket_id del usuario, más reciente primero (máx. 200) |
 | `borrador:<ticket_id>` | `BorradorTicket + user_id` (JSON) | 1800 s (30 min) | Borrador pre-confirmación con el reporte original |
@@ -84,12 +85,21 @@ El Worker escribe el resultado y la primera respuesta juntos en
 Así, los webhooks pueden modificar la ficha sin sobrescribir la primera
 respuesta. Una respuesta útil muestra `completado` y `analizada` si el ticket
 sigue en su estado inicial. La ficha base guarda `enviada_manual: true` si un
-mantenedor elige expresamente volver a `enviada`.
+mantenedor elige expresamente volver a `enviada`. El equipo puede volver a
+`analizada` mediante la etiqueta explícita si existe un análisis completado.
 
-El resultado `fallido` conserva el estado del ticket y aporta un acuse. Si a los
-dos minutos de la creación sigue faltando el resultado, la API deriva
-`fallido` y un acuse fechado al vencer el plazo. Los valores terminales ya
-incluidos en fichas anteriores se siguen leyendo de la propia ficha.
+El resultado `fallido` conserva el estado del ticket y aporta un acuse. Si
+las tres escrituras del resultado fallan, el Worker intenta dejar ese acuse en
+`analisis-reserva:<ticket_id>`. Si tras dos minutos ambas claves siguen
+ausentes, la API intenta guardar la reserva con fecha del vencimiento. Si
+falla una lectura o la escritura de esa reserva, devuelve HTTP 503. Un
+resultado principal que se haga visible después prevalece sobre la reserva,
+y solo se muestra la respuesta del resultado vigente.
+
+La compatibilidad es aditiva. Las fichas antiguas con análisis terminal ya
+incluido se leen de la propia ficha, y la ausencia de `analisis_estado` sigue
+devolviendo `null`. Las fichas con análisis pendiente y las claves creadas en
+la ronda anterior se leen sin migración previa.
 
 ### Tipo `BorradorTicket`
 

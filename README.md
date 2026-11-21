@@ -419,15 +419,20 @@ Si se agotan los intentos, `analisis_estado` pasa a `fallido` y el ticket sigue
 confirma la recepción y explica que el asistente no pudo analizar la incidencia.
 Tanto la respuesta inicial como el acuse se guardan en KV antes de copiarse en
 GitHub. El Worker guarda ese resultado en una clave independiente de la ficha
-que actualizan los webhooks. Si KV rechaza la escritura, la intenta hasta tres
-veces. Si al cabo de dos minutos el resultado sigue sin estar disponible, el
-historial muestra `fallido` y explica la falta de resultado. Los registros de
-diagnóstico incluyen el identificador del ticket, la fase, el resultado y la
-categoría de error cuando procede.
+que actualizan los webhooks. Si KV rechaza las tres escrituras del resultado,
+el Worker intenta guardar un acuse con estado `fallido` en una clave de
+reserva. Si al cabo de dos minutos ambas claves siguen ausentes, el historial
+intenta registrar ese acuse antes de mostrarlo. Devuelve HTTP 503 si falla la
+lectura del resultado o la escritura de la reserva. Los registros de diagnóstico
+incluyen el identificador del ticket, la fase, el resultado y la categoría de
+error cuando procede.
 
-Un reintento de confirmación devuelve el ticket del mismo usuario si ya es
-visible en KV, incluso si fallaron el índice, el contador o la limpieza del
-borrador después de guardar el ticket.
+La confirmación solo devuelve HTTP 200 si la ficha está guardada y el Worker ha
+asegurado los índices de historial y webhook. Si falla el indexado, devuelve
+HTTP 503 con `CONFIRMACION_PENDIENTE` y conserva el borrador. Repetir la
+confirmación con el mismo identificador y usuario repara los índices de la
+ficha ya visible en KV sin crear otro issue. El análisis se inicia al persistir
+la ficha.
 
 ### Marcadores
 

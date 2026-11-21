@@ -188,9 +188,12 @@ rutas.post('/github', async (c) => {
     return c.json({ ok: true, ignorado: 'primera respuesta ya registrada' });
   }
 
-  const enviadaManual = evento === 'issues' && payload.action === 'labeled'
-    && payload.issue?.state === 'open' && payload.label?.name === 'estado:enviada' && payload.sender?.type === 'User';
-  const estado = enviadaManual ? 'enviada' : estadoDesdePayload(payload, evento);
+  const etiqueta = payload.label?.name;
+  const etiquetadoManual = evento === 'issues' && payload.action === 'labeled'
+    && payload.issue?.state === 'open' && payload.sender?.type === 'User';
+  const estadoDeEtiqueta = etiquetadoManual && etiqueta ? ETIQUETA_A_ESTADO[etiqueta] : undefined;
+  const etiquetaManual = estadoDeEtiqueta === 'enviada' || estadoDeEtiqueta === 'analizada' ? estadoDeEtiqueta : undefined;
+  const estado = etiquetaManual ?? estadoDesdePayload(payload, evento);
   const respuesta = respuestaDesdePayload(payload, evento);
   if (!estado && !respuesta) return c.json({ ok: true, ignorado: 'sin cambios' });
 
@@ -198,8 +201,9 @@ rutas.post('/github', async (c) => {
   const ticket = await almacen.aplicarEventoDeIssue(numero, {
     estado: estado ?? undefined,
     respuesta: respuesta ?? undefined,
-    enviadaManual,
-  });
+    etiquetaManual,
+  }).catch(() => undefined);
+  if (ticket === undefined) return c.json({ error: 'El seguimiento no está disponible temporalmente.' }, 503);
 
   // Un issue creado a mano en el repo no tiene ticket asociado: no es un error.
   if (!ticket) return c.json({ ok: true, ignorado: 'issue sin ticket' });

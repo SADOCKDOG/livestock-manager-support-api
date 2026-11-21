@@ -97,7 +97,7 @@ async function escenario(t: TestContext, opciones: {
       return Array.isArray(clave) ? new Map(clave.map(id => [id, leer(id)])) : leer(clave);
     },
     async put(clave: string, valor: string) {
-      const esAnalisis = clave.startsWith('analisis:') || (clave.startsWith('ticket:') &&
+      const esAnalisis = clave.startsWith('analisis:') || clave.startsWith('analisis-reserva:') || (clave.startsWith('ticket:') &&
         ['completado', 'fallido'].includes(JSON.parse(valor).analisis_estado));
       if (esAnalisis) {
         await opciones.antesDeGuardarAnalisis?.();
@@ -611,7 +611,7 @@ test('un webhook de etiqueta con una lectura anterior al análisis conserva la p
   assert.equal(ticket.respuestas?.length, 1);
 });
 
-test('una etiqueta humana puede devolver a enviada un ticket cuyo análisis terminó', async (t) => {
+test('el equipo puede devolver un ticket a enviada y a analizada con un análisis completado', async (t) => {
   const { crearBorrador, solicitar, detalle, enviarEventoGitHub, pendientes } = await escenario(t);
   const id = await crearBorrador();
   assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
@@ -628,6 +628,48 @@ test('una etiqueta humana puede devolver a enviada un ticket cuyo análisis term
   assert.equal(ticket.estado, 'enviada');
   assert.equal(ticket.analisis_estado, 'completado');
   assert.equal(ticket.respuestas?.length, 1);
+  const vuelveAnalizada = await enviarEventoGitHub('issues', {
+    action: 'labeled',
+    issue: { number: 123, state: 'open', labels: [{ name: 'estado:enviada' }, { name: 'estado:analizada' }] },
+    label: { name: 'estado:analizada' },
+    sender: { type: 'User' },
+  });
+  assert.equal(vuelveAnalizada.status, 200);
+  assert.equal((await detalle(id)).estado, 'analizada');
+});
+
+test('una lectura fallida del análisis completado da 503 sin anunciar un fallo del análisis', async (t) => {
+  const logs = capturarLogs(t);
+  const { crearBorrador, solicitar, detalle, kv, pendientes } = await escenario(t);
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  assert.equal((await detalle(id)).analisis_estado, 'completado');
+  const futuro = Date.now() + 121_000;
+  t.mock.method(Date, 'now', () => futuro);
+  const leer = kv.get;
+  let sinLectura = true;
+  t.mock.method(kv, 'get', async (clave: string | string[], tipo?: string) => {
+    const claves = typeof clave === 'string' ? [clave] : clave;
+    if (sinLectura && claves.includes(`analisis:${id}`)) {
+      throw new Error(`KV GET failed: 503 ${detallePrivado} ${credencialPrivada}`);
+    }
+    return leer(clave, tipo);
+  });
+  for (const ruta of [`/tickets/${id}`, '/tickets']) {
+    const respuesta = await solicitar(ruta);
+    assert.equal(respuesta.status, 503);
+    const cuerpo = await respuesta.json();
+    assert.equal(cuerpo.analisis_estado, undefined);
+    assert.match(cuerpo.error, /temporalmente/i);
+  }
+  sinLectura = false;
+  const recuperado = await detalle(id);
+  assert.equal(recuperado.estado, 'analizada');
+  assert.equal(recuperado.analisis_estado, 'completado');
+  assert.equal(recuperado.respuestas?.length, 1);
+  assert.equal(await kv.get(`analisis-reserva:${id}`), null);
+  logs.verificarPrivacidad();
 });
 
 test('una escritura de análisis retrasada conserva el mensaje y el estado del equipo', async (t) => {
@@ -665,11 +707,39 @@ test('dos rechazos consecutivos de KV permiten guardar el resultado en el tercer
   assert.equal(ticket.respuestas?.length, 1);
 });
 
-test('si KV sigue rechazando la escritura, el plazo vencido explica que falta el resultado', async (t) => {
+test('agotadas tres escrituras del análisis se guarda un resultado fallido de reserva', async (t) => {
+  const { crearBorrador, solicitar, detalle, pendientes, kv } = await escenario(t, { fallosAnalisis: 3 });
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  assert.equal(await kv.get(`analisis:${id}`), null);
+  const reserva = await kv.get(`analisis-reserva:${id}`, 'json');
+  assert.equal(reserva?.analisis_estado, 'fallido');
+  assert.equal((await detalle(id)).analisis_estado, 'fallido');
+  assert.equal((await detalle(id)).estado, 'enviada');
+
+  // Si KV aceptó el resultado anterior y lo hizo visible después de la
+  // reserva, el historial vuelve a mostrar ese resultado con una sola respuesta.
+  await kv.put(`analisis:${id}`, JSON.stringify({
+    analisis_estado: 'completado',
+    respuesta: { fecha, autor: 'ia', texto: datosRespuesta.resumen },
+  }));
+  const ticket = await detalle(id);
+  assert.equal(ticket.analisis_estado, 'completado');
+  assert.equal(ticket.estado, 'analizada');
+  assert.equal(ticket.respuestas?.length, 1);
+  assert.equal(ticket.respuestas?.[0].texto, datosRespuesta.resumen);
+});
+
+test('una caída de escritura impide confirmar el resultado hasta recuperar KV y guardar la reserva', async (t) => {
   const logs = capturarLogs(t);
-  const { crearBorrador, solicitar, detalle, pendientes } = await escenario(t, {
-    fallosAnalisis: Infinity,
-    errorAnalisis: `KV PUT failed: 503 Service unavailable ${detallePrivado} ${credencialPrivada}`,
+  let escrituraBloqueada = true;
+  const { crearBorrador, solicitar, detalle, pendientes, kv } = await escenario(t, {
+    async antesDeGuardarAnalisis() {
+      if (escrituraBloqueada) {
+        throw new Error(`KV PUT failed: 503 Service unavailable ${detallePrivado} ${credencialPrivada}`);
+      }
+    },
   });
   const id = await crearBorrador();
   assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
@@ -677,10 +747,14 @@ test('si KV sigue rechazando la escritura, el plazo vencido explica que falta el
   assert.equal((await detalle(id)).analisis_estado, 'pendiente');
   const futuro = Date.now() + 121_000;
   t.mock.method(Date, 'now', () => futuro);
+  assert.equal((await solicitar(`/tickets/${id}`)).status, 503);
+  assert.equal((await solicitar('/tickets')).status, 503);
+  escrituraBloqueada = false;
   const ticket = await detalle(id);
   assert.equal(ticket.estado, 'enviada');
   assert.equal(ticket.analisis_estado, 'fallido');
   assert.match(ticket.respuestas?.[0]?.texto ?? '', /resultado del análisis automático no está disponible/i);
+  assert.equal((await kv.get(`analisis-reserva:${id}`, 'json'))?.analisis_estado, 'fallido');
   const listado = await (await solicitar('/tickets')).json();
   assert.equal(listado.tickets[0].respuestas, 1);
   assert.ok(logs.eventos().some((evento) => (
@@ -743,3 +817,57 @@ for (const fallo of ['contador', 'borrador', 'indice'] as const) {
     logs.verificarPrivacidad();
   });
 }
+
+for (const indice of ['issue', 'tickets-usuario'] as const) {
+  test(`la falta persistente del índice ${indice} devuelve 503 y conserva el borrador para reintentar`, async (t) => {
+    const logs = capturarLogs(t);
+    const { crearBorrador, solicitar, detalle, pendientes, github, kv, enviarWebhook } = await escenario(t, {
+      maximoTickets: '1',
+    });
+    const id = await crearBorrador();
+    const guardar = kv.put;
+    let indiceBloqueado = true;
+    t.mock.method(kv, 'put', async (clave: string, valor: string) => {
+      if (indiceBloqueado && clave.startsWith(`${indice}:`)) throw new Error('KV PUT failed: 503');
+      return guardar(clave, valor);
+    });
+    const confirmacion = await solicitar('/tickets/confirm', { ticket_id: id });
+    assert.equal(confirmacion.status, 503);
+    assert.equal((await confirmacion.json()).codigo, 'CONFIRMACION_PENDIENTE');
+    assert.ok(await kv.get(`borrador:${id}`, 'json'));
+    assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 503);
+    await Promise.all(pendientes);
+    assert.equal((await detalle(id)).analisis_estado, 'completado');
+    indiceBloqueado = false;
+    const reintento = await solicitar('/tickets/confirm', { ticket_id: id });
+    assert.equal(reintento.status, 200);
+    assert.equal((await reintento.json()).ticket_id, id);
+    assert.equal(await kv.get(`borrador:${id}`), null);
+    assert.equal(github.mock.calls.filter(({ arguments: [url] }) => String(url).endsWith('/issues')).length, 1);
+    const listado = await (await solicitar('/tickets')).json();
+    assert.equal(listado.tickets[0].ticket_id, id);
+    assert.equal((await enviarWebhook('Mensaje del equipo tras reintentar.', 'User')).status, 200);
+    assert.equal((await detalle(id)).respuestas?.length, 2);
+    logs.verificarPrivacidad();
+  });
+}
+
+test('la primera escritura transitoria de la ficha conserva un solo issue creado', async (t) => {
+  const logs = capturarLogs(t);
+  const { crearBorrador, solicitar, detalle, pendientes, github, kv } = await escenario(t);
+  const id = await crearBorrador();
+  const guardar = kv.put;
+  let rechazarPrimera = true;
+  t.mock.method(kv, 'put', async (clave: string, valor: string) => {
+    if (clave === `ticket:${id}` && rechazarPrimera) {
+      rechazarPrimera = false;
+      throw new Error('KV PUT failed: 503');
+    }
+    return guardar(clave, valor);
+  });
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  assert.equal((await detalle(id)).analisis_estado, 'completado');
+  assert.equal(github.mock.calls.filter(({ arguments: [url] }) => String(url).endsWith('/issues')).length, 1);
+  logs.verificarPrivacidad();
+});

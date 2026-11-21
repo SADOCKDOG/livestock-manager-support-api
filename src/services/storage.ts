@@ -6,6 +6,7 @@
  *   email:<email>             -> user_id            (para el login)
  *   ticket:<ticket_id>        -> Ticket (incluye las respuestas del equipo)
  *   analisis:<ticket_id>      -> resultado y primera respuesta automáticos
+ *   analisis-reserva:<id>     -> fallo de persistencia de la primera respuesta
  *   issue:<numero>            -> ticket_id          (para el webhook)
  *   tickets-usuario:<user_id> -> string[] (ticket_id, mas reciente primero)
  *   borrador:<ticket_id>      -> BorradorTicket     (TTL corto)
@@ -43,15 +44,7 @@ interface ResultadoAnalisis {
 type TicketBase = Ticket & { enviada_manual?: true };
 
 function incorporarResultado(ticket: TicketBase, resultado: ResultadoAnalisis | null): Ticket {
-  if (ticket.analisis_estado !== 'pendiente') return ticket;
-  if (!resultado) {
-    const limite = Date.parse(ticket.created_at) + PLAZO_RESULTADO_MS;
-    if (!(Date.now() >= limite)) return ticket;
-    resultado = {
-      analisis_estado: 'fallido',
-      respuesta: { autor: 'ia', fecha: new Date(limite).toISOString(), texto: ACUSE_SIN_RESULTADO },
-    };
-  }
+  if (ticket.analisis_estado !== 'pendiente' || !resultado) return ticket;
 
   const { analisis_estado, respuesta } = resultado;
   const respuestas = [...(ticket.respuestas ?? []), respuesta]
@@ -153,7 +146,7 @@ export class Almacen {
   // --- Tickets --------------------------------------------------------------
 
   async guardarTicket(ticket: Ticket): Promise<void> {
-    await this.kv.put(`ticket:${ticket.ticket_id}`, JSON.stringify(ticket));
+    await reintentarEscritura(() => this.kv.put(`ticket:${ticket.ticket_id}`, JSON.stringify(ticket)));
   }
 
   async indexarTicket(ticket: Ticket): Promise<void> {
@@ -173,13 +166,22 @@ export class Almacen {
     });
   }
 
-  private obtenerTicketBase(ticketId: string): Promise<TicketBase | null> {
+  obtenerTicketBase(ticketId: string): Promise<TicketBase | null> {
     return this.kv.get<TicketBase>(`ticket:${ticketId}`, 'json');
+  }
+
+  private async guardarReservaVencida(ticket: TicketBase): Promise<ResultadoAnalisis | null> {
+    const limite = Date.parse(ticket.created_at) + PLAZO_RESULTADO_MS;
+    if (!(Date.now() >= limite)) return null;
+    return this.guardarReservaAnalisis(ticket.ticket_id, new Date(limite).toISOString());
   }
 
   private async agregarResultadoAnalisis(ticket: TicketBase): Promise<Ticket> {
     if (ticket.analisis_estado !== 'pendiente') return ticket;
-    const resultado = await this.kv.get<ResultadoAnalisis>(`analisis:${ticket.ticket_id}`, 'json').catch(() => null);
+    const id = ticket.ticket_id;
+    const resultado = await this.kv.get<ResultadoAnalisis>(`analisis:${id}`, 'json') ??
+      await this.kv.get<ResultadoAnalisis>(`analisis-reserva:${id}`, 'json') ??
+      await this.guardarReservaVencida(ticket);
     return incorporarResultado(ticket, resultado);
   }
 
@@ -188,27 +190,37 @@ export class Almacen {
     return ticket ? ticket.estado === 'enviada' && !ticket.enviada_manual : null;
   }
 
-  async obtenerTicket(ticketId: string): Promise<Ticket | null> {
+  async obtenerTicket(ticketId: string, userId: string): Promise<Ticket | null> {
     const ticket = await this.obtenerTicketBase(ticketId);
-    return ticket && this.agregarResultadoAnalisis(ticket);
+    return ticket?.user_id === userId ? this.agregarResultadoAnalisis(ticket) : null;
+  }
+
+  private async leerResultadosAnalisis(claves: string[]): Promise<Map<string, ResultadoAnalisis | null>> {
+    const lotes = await Promise.all(
+      Array.from({ length: Math.ceil(claves.length / MAX_CLAVES_POR_LECTURA) }, (_, i) => {
+        const inicio = i * MAX_CLAVES_POR_LECTURA;
+        return this.kv.get<ResultadoAnalisis>(claves.slice(inicio, inicio + MAX_CLAVES_POR_LECTURA), 'json');
+      }),
+    );
+    return new Map(lotes.flatMap(lote => [...lote]));
   }
 
   async listarTicketsDeUsuario(userId: string, limite = 50): Promise<Ticket[]> {
     const ids = (await this.kv.get<string[]>(`tickets-usuario:${userId}`, 'json')) ?? [];
     const tickets = (await Promise.all(ids.slice(0, limite).map(id => this.obtenerTicketBase(id))))
-      .filter((ticket): ticket is TicketBase => ticket !== null);
-    const clavesAnalisis = tickets.filter(ticket => ticket.analisis_estado === 'pendiente')
-      .map(ticket => `analisis:${ticket.ticket_id}`);
-    const resultados = await Promise.all(
-      Array.from({ length: Math.ceil(clavesAnalisis.length / MAX_CLAVES_POR_LECTURA) }, (_, i) => {
-        const inicio = i * MAX_CLAVES_POR_LECTURA;
-        const lote = clavesAnalisis.slice(inicio, inicio + MAX_CLAVES_POR_LECTURA);
-        return this.kv.get<ResultadoAnalisis>(lote, 'json')
-          .catch(() => new Map<string, ResultadoAnalisis | null>());
-      }),
-    );
-    const porClave = new Map(resultados.flatMap(lote => [...lote]));
-    return tickets.map(ticket => incorporarResultado(ticket, porClave.get(`analisis:${ticket.ticket_id}`) ?? null));
+      .filter((ticket): ticket is TicketBase => ticket?.user_id === userId);
+    const pendientes = tickets.filter(ticket => ticket.analisis_estado === 'pendiente');
+    const resultados = await this.leerResultadosAnalisis(pendientes.map(ticket => `analisis:${ticket.ticket_id}`));
+    const sinResultado = pendientes.filter(ticket => !resultados.get(`analisis:${ticket.ticket_id}`));
+    const reservas = await this.leerResultadosAnalisis(sinResultado.map(ticket => `analisis-reserva:${ticket.ticket_id}`));
+
+    return Promise.all(tickets.map(async (ticket) => {
+      if (ticket.analisis_estado !== 'pendiente') return ticket;
+      const resultado = resultados.get(`analisis:${ticket.ticket_id}`) ??
+        reservas.get(`analisis-reserva:${ticket.ticket_id}`) ??
+        await this.guardarReservaVencida(ticket);
+      return incorporarResultado(ticket, resultado);
+    }));
   }
 
   /**
@@ -224,7 +236,7 @@ export class Almacen {
    */
   async aplicarEventoDeIssue(
     numeroIssue: number,
-    cambios: { estado?: EstadoTicket; respuesta?: RespuestaTicket; enviadaManual?: boolean },
+    cambios: { estado?: EstadoTicket; respuesta?: RespuestaTicket; etiquetaManual?: 'enviada' | 'analizada' },
   ): Promise<Ticket | null> {
     const ticketId = await this.kv.get(`issue:${numeroIssue}`, 'text');
     if (!ticketId) return null;
@@ -233,10 +245,16 @@ export class Almacen {
 
     // En tickets nuevos, la clave de análisis decide «analizada». Para los
     // anteriores, el eco de GitHub no debe deshacer un avance del equipo.
+    const analizadaManual = cambios.etiquetaManual === 'analizada' && (
+      ticket.analisis_estado === undefined || ticket.analisis_estado === 'completado' ||
+      (ticket.analisis_estado === 'pendiente' &&
+        (await this.kv.get<ResultadoAnalisis>(`analisis:${ticketId}`, 'json'))?.analisis_estado === 'completado')
+    );
     const ignorarEstadoAutomatico =
-      cambios.estado === 'analizada' &&
-      (ticket.analisis_estado === 'pendiente' || RANGO_ESTADO[ticket.estado] > RANGO_ESTADO.analizada);
-    const fijaEnviada = cambios.enviadaManual && !ticket.enviada_manual;
+      cambios.estado === 'analizada' && !analizadaManual &&
+      (ticket.analisis_estado === 'pendiente' || ticket.analisis_estado === 'fallido' ||
+        RANGO_ESTADO[ticket.estado] > RANGO_ESTADO.analizada);
+    const fijaEnviada = cambios.etiquetaManual === 'enviada' && !ticket.enviada_manual;
 
     // Un evento que no aporta nada no debe escribir. KV no tiene escrituras
     // condicionales y sus lecturas van con retraso, asi que este metodo lee,
@@ -251,9 +269,10 @@ export class Almacen {
       !cambios.respuesta &&
       !fijaEnviada &&
       (!cambios.estado || ignorarEstadoAutomatico || cambios.estado === ticket.estado);
-    if (sinCambios) return this.agregarResultadoAnalisis(ticket);
+    if (sinCambios) return this.agregarResultadoAnalisis(ticket).catch(() => ticket);
 
     if (fijaEnviada) ticket.enviada_manual = true;
+    if (analizadaManual) delete ticket.enviada_manual;
 
     if (cambios.estado && !ignorarEstadoAutomatico) {
       ticket.estado = cambios.estado;
@@ -280,7 +299,8 @@ export class Almacen {
 
     ticket.updated_at = new Date().toISOString();
     await this.kv.put(`ticket:${ticketId}`, JSON.stringify(ticket));
-    return this.agregarResultadoAnalisis(ticket);
+    // La lectura del análisis no invalida un webhook ya aplicado.
+    return this.agregarResultadoAnalisis(ticket).catch(() => ticket);
   }
 
   /**
@@ -318,7 +338,7 @@ export class Almacen {
     }
     ticket.updated_at = new Date().toISOString();
     await this.kv.put('ticket:' + ticketId, JSON.stringify(ticket));
-    return this.agregarResultadoAnalisis(ticket);
+    return this.agregarResultadoAnalisis(ticket).catch(() => ticket);
   }
 
   async guardarPrimeraRespuesta(
@@ -329,6 +349,17 @@ export class Almacen {
     const resultado: ResultadoAnalisis = { analisis_estado, respuesta };
     // Los webhooks y el análisis escriben en claves independientes.
     await reintentarEscritura(() => this.kv.put(`analisis:${ticketId}`, JSON.stringify(resultado)));
+  }
+
+  async guardarReservaAnalisis(ticketId: string, fecha: string): Promise<ResultadoAnalisis> {
+    const reserva: ResultadoAnalisis = {
+      analisis_estado: 'fallido',
+      respuesta: { autor: 'ia', fecha, texto: ACUSE_SIN_RESULTADO },
+    };
+    // La reserva tiene su propia clave porque una lectura obsoleta podría
+    // desconocer un resultado real cuya escritura ya fue aceptada.
+    await this.kv.put(`analisis-reserva:${ticketId}`, JSON.stringify(reserva));
+    return reserva;
   }
 
   /**

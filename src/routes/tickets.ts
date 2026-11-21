@@ -54,6 +54,14 @@ import type {
 
 const rutas = new Hono<{ Bindings: Env; Variables: Variables }>();
 
+const INCIDENCIAS_NO_DISPONIBLES = {
+  error: 'La información de incidencias no está disponible temporalmente. Inténtalo de nuevo.',
+};
+const CONFIRMACION_PENDIENTE = {
+  error: 'La incidencia está registrada. El seguimiento todavía no está disponible. Reintenta la confirmación.',
+  codigo: 'CONFIRMACION_PENDIENTE',
+};
+
 /**
  * Veces que el usuario puede responder «sigue sin funcionar» antes de que la
  * incidencia pase a atencion humana. A la tercera la maquina deja de decidir.
@@ -118,6 +126,7 @@ async function agenteResponde(
     );
   } catch {
     registrarResultadoIA(id, 'primera_respuesta', 'fallido', 'persistencia');
+    await almacen.guardarReservaAnalisis(id, new Date().toISOString()).catch(() => undefined);
     return;
   }
 
@@ -271,6 +280,20 @@ function resumenConfirmacion(ticket: Ticket) {
   };
 }
 
+async function asegurarSeguimiento(almacen: Almacen, ticket: Ticket): Promise<boolean> {
+  const id = ticket.ticket_id;
+  try {
+    await almacen.indexarTicket(ticket);
+  } catch {
+    registrarResultadoIA(id, 'confirmacion', 'fallido', 'indices');
+    return false;
+  }
+  await almacen.borrarBorrador(id).catch(() => {
+    registrarResultadoIA(id, 'confirmacion', 'fallido', 'limpieza_borrador');
+  });
+  return true;
+}
+
 /**
  * Paso 2: confirmar. Aqui si se crea el issue. Se aceptan las ediciones que el
  * usuario haya hecho sobre el borrador, limpiandolas de nuevo.
@@ -284,12 +307,11 @@ rutas.post('/confirm', requiereSesion, requiereLicencia, async (c) => {
 
   const usuario = c.get('usuario');
   const almacen = new Almacen(c.env.TICKETS_KV);
-  const confirmado = await almacen.obtenerTicket(ticketId);
+  const confirmado = await almacen.obtenerTicketBase(ticketId).catch(() => undefined);
+  if (confirmado === undefined) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
   if (confirmado) {
     if (confirmado.user_id !== usuario.user_id) return c.json({ error: 'Ese borrador no es tuyo' }, 403);
-    await almacen.indexarTicket(confirmado).catch(() => {
-      registrarResultadoIA(ticketId, 'confirmacion', 'fallido', 'indices');
-    });
+    if (!await asegurarSeguimiento(almacen, confirmado)) return c.json(CONFIRMACION_PENDIENTE, 503);
     return c.json(resumenConfirmacion(confirmado));
   }
 
@@ -371,23 +393,25 @@ rutas.post('/confirm', requiereSesion, requiereLicencia, async (c) => {
     updated_at: ahora,
   };
 
-  await almacen.guardarTicket(ticket);
+  try {
+    await almacen.guardarTicket(ticket);
+  } catch {
+    registrarResultadoIA(ticketId, 'confirmacion', 'fallido', 'persistencia');
+    return c.json({ error: 'No se ha podido guardar la confirmación de la incidencia.' }, 503);
+  }
+
   c.executionCtx.waitUntil(
     agenteResponde(c.env, numeroIssue, { ...borrador, titulo, descripcion, pasos_reproduccion: pasos }, contexto),
   );
 
-  await Promise.all([
-    almacen.indexarTicket(ticket).catch(() => {
-      registrarResultadoIA(ticketId, 'confirmacion', 'fallido', 'indices');
-    }),
+  const [seguimientoDisponible] = await Promise.all([
+    asegurarSeguimiento(almacen, ticket),
     almacen.incrementarContadorDelDia(usuario.user_id).catch(() => {
       registrarResultadoIA(ticketId, 'confirmacion', 'fallido', 'cuota');
     }),
-    almacen.borrarBorrador(ticketId).catch(() => {
-      registrarResultadoIA(ticketId, 'confirmacion', 'fallido', 'limpieza_borrador');
-    }),
   ]);
 
+  if (!seguimientoDisponible) return c.json(CONFIRMACION_PENDIENTE, 503);
   return c.json(resumenConfirmacion(ticket));
 });
 
@@ -395,7 +419,8 @@ rutas.post('/confirm', requiereSesion, requiereLicencia, async (c) => {
 rutas.get('/', requiereSesion, async (c) => {
   const usuario = c.get('usuario');
   const almacen = new Almacen(c.env.TICKETS_KV);
-  const tickets = await almacen.listarTicketsDeUsuario(usuario.user_id);
+  const tickets = await almacen.listarTicketsDeUsuario(usuario.user_id).catch(() => null);
+  if (!tickets) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
   return c.json({
     tickets: tickets.map((t) => {
       const respuestas = t.respuestas ?? [];
@@ -447,7 +472,8 @@ rutas.post('/:id/responder', requiereSesion, async (c) => {
   if (!texto) return c.json({ error: 'El mensaje esta vacio' }, 400);
 
   const almacen = new Almacen(c.env.TICKETS_KV);
-  const ticket = await almacen.obtenerTicket(id);
+  const ticket = await almacen.obtenerTicketBase(id).catch(() => undefined);
+  if (ticket === undefined) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
   // Mismo 404 que en el detalle: no se filtra que la incidencia exista.
   if (!ticket || ticket.user_id !== usuario.user_id) {
     return c.json({ error: 'Incidencia no encontrada' }, 404);
@@ -524,7 +550,8 @@ rutas.post('/:id/confirmar', requiereSesion, async (c) => {
   if (!id) return c.json({ error: 'Falta el identificador' }, 400);
 
   const almacen = new Almacen(c.env.TICKETS_KV);
-  const ticket = await almacen.obtenerTicket(id);
+  const ticket = await almacen.obtenerTicketBase(id).catch(() => undefined);
+  if (ticket === undefined) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
   if (!ticket || ticket.user_id !== usuario.user_id) {
     return c.json({ error: 'Incidencia no encontrada' }, 404);
   }
@@ -554,10 +581,11 @@ rutas.get('/:id', requiereSesion, async (c) => {
   if (!id) return c.json({ error: 'Falta el identificador' }, 400);
 
   const almacen = new Almacen(c.env.TICKETS_KV);
-  const ticket = await almacen.obtenerTicket(id);
+  const ticket = await almacen.obtenerTicket(id, usuario.user_id).catch(() => undefined);
+  if (ticket === undefined) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
 
   // Mismo 404 si no existe o si es de otro usuario: no se filtra que exista.
-  if (!ticket || ticket.user_id !== usuario.user_id) {
+  if (!ticket) {
     return c.json({ error: 'Incidencia no encontrada' }, 404);
   }
 
