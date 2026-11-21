@@ -24,6 +24,9 @@
 /** Primera linea de todo comentario del agente. Invisible en GitHub. */
 export const MARCADOR_AGENTE = '<!-- livestock:respuesta-agente -->';
 
+/** La primera respuesta ya se guardó en KV antes de publicar el comentario. */
+const MARCADOR_PRIMERA_RESPUESTA = '<!-- livestock:primera-respuesta -->';
+
 /**
  * Encabezado visible. La app tambien rotula el autor, pero el comentario tiene
  * que decir lo que es tambien en GitHub, donde no hay rotulo que valga.
@@ -36,11 +39,19 @@ const ENCABEZADO =
  * preferible a dejar la incidencia sin ninguna senal de vida.
  */
 export const ACUSE_DE_RESERVA =
-  'Hemos recibido tu incidencia y ya esta registrada. El equipo la revisara y te respondera por aqui.';
+  'Hemos recibido tu incidencia. El asistente no ha podido analizarla automáticamente. El equipo la revisará y te responderá por aquí.';
 
 /** Cuerpo del comentario listo para publicar. */
 export function comentarioDelAgente(texto: string): string {
   return [MARCADOR_AGENTE, ENCABEZADO, '', texto].join('\n');
+}
+
+export function comentarioPrimeraRespuesta(texto: string): string {
+  return [MARCADOR_PRIMERA_RESPUESTA, ENCABEZADO, '', texto].join('\n');
+}
+
+export function esPrimeraRespuesta(cuerpo: string | undefined): boolean {
+  return (cuerpo ?? '').trimStart().startsWith(MARCADOR_PRIMERA_RESPUESTA);
 }
 
 /** True si el comentario lo escribio el agente (y no la hipotesis del bot). */

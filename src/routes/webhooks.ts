@@ -11,7 +11,7 @@
 
 import { Hono } from 'hono';
 import { Almacen } from '../services/storage';
-import { esDelAgente, textoSinMarcador } from '../utils/agente';
+import { esDelAgente, esPrimeraRespuesta, textoSinMarcador } from '../utils/agente';
 import { firmaWebhookValida } from '../utils/verifyWebhookSignature';
 import type { EstadoTicket, Env, RespuestaTicket, Variables } from '../types';
 
@@ -110,13 +110,9 @@ function estadoDesdePayload(payload: PayloadIssue, evento: string): EstadoTicket
   const etiquetaAutomatica = porEtiqueta === null || porEtiqueta === 'enviada' || porEtiqueta === 'analizada';
   if (comentarioDePersona && etiquetaAutomatica) return 'revision';
 
-  // La respuesta del agente deja la incidencia «analizada», nunca «revision»:
-  // decir que el equipo la esta mirando cuando solo la ha leido un modelo seria
-  // mentirle al usuario. `aplicarEventoDeIssue` impide ademas que este estado
-  // haga retroceder un ticket que una persona ya habia movido.
-  if (comentarioNuevo && esDelAgente(payload.comment?.body) && etiquetaAutomatica) {
-    return 'analizada';
-  }
+  // Un comentario de seguimiento se incorpora al hilo. Para el estado,
+  // prevalece el resultado que guardó el Worker o un evento de etiquetado.
+  if (comentarioNuevo && esDeLaApp(payload.comment) && etiquetaAutomatica) return null;
 
   return porEtiqueta;
 }
@@ -179,6 +175,16 @@ rutas.post('/github', async (c) => {
 
   const numero = payload.issue?.number;
   if (typeof numero !== 'number') return c.json({ ok: true, ignorado: 'sin numero' });
+
+  if (evento === 'issues' && payload.action === 'opened') {
+    return c.json({ ok: true, ignorado: 'estado inicial registrado al confirmar' });
+  }
+
+  // La primera respuesta y su estado se guardan juntos antes de publicar.
+  // El eco no debe duplicar el mensaje ni volver a aplicar la etiqueta antigua.
+  if (evento === 'issue_comment' && esDeLaApp(payload.comment) && esPrimeraRespuesta(payload.comment?.body)) {
+    return c.json({ ok: true, ignorado: 'primera respuesta ya registrada' });
+  }
 
   const estado = estadoDesdePayload(payload, evento);
   const respuesta = respuestaDesdePayload(payload, evento);

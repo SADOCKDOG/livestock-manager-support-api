@@ -84,11 +84,7 @@ function normalizarClave(clave: string): string {
     return aPEM(pkcs1APkcs8(der), 'PRIVATE KEY');
   }
 
-  const corte = limpia.indexOf('\n');
-  throw new Error(
-    'GITHUB_APP_PRIVATE_KEY no parece una clave PEM. Empieza por: ' +
-      JSON.stringify(limpia.slice(0, corte === -1 ? 40 : corte)),
-  );
+  throw new Error('GITHUB_APP_PRIVATE_KEY no parece una clave PEM');
 }
 
 /** JWT firmado con la clave privada de la App (valido 10 min como maximo). */
@@ -121,9 +117,7 @@ async function tokenDeInstalacion(env: Env): Promise<string> {
     },
   );
   if (!respuesta.ok) {
-    throw new Error(
-      `No se pudo obtener el installation token (${respuesta.status}): ${await respuesta.text()}`,
-    );
+    throw new Error(`No se pudo obtener el installation token (${respuesta.status})`);
   }
   const datos = (await respuesta.json()) as { token: string; expires_at: string };
   tokenCacheado = { token: datos.token, expira: Date.parse(datos.expires_at) };
@@ -169,9 +163,7 @@ export async function crearIssue(env: Env, datos: DatosIssue): Promise<number> {
     },
   );
   if (!respuesta.ok) {
-    throw new Error(
-      `GitHub rechazo la creacion del issue (${respuesta.status}): ${await respuesta.text()}`,
-    );
+    throw new Error(`GitHub rechazo la creacion del issue (${respuesta.status})`);
   }
   const issue = (await respuesta.json()) as { number: number };
   return issue.number;
@@ -185,7 +177,7 @@ export async function reemplazarEtiquetaDeEstado(
   numero: number,
   anterior: string,
   nueva: string,
-): Promise<void> {
+): Promise<boolean> {
   const base = `/repos/${env.GITHUB_REPO_OWNER}/${env.GITHUB_REPO_NAME}/issues/${numero}`;
 
   await peticionGitHub(env, `${base}/labels/${encodeURIComponent(anterior)}`, {
@@ -196,9 +188,7 @@ export async function reemplazarEtiquetaDeEstado(
     method: 'POST',
     body: JSON.stringify({ labels: [nueva] }),
   });
-  if (!respuesta.ok) {
-    console.warn('[github] no se pudo etiquetar el issue', numero, respuesta.status);
-  }
+  return respuesta.ok;
 }
 
 /**
@@ -214,11 +204,7 @@ export async function comentarIssue(
     `/repos/${env.GITHUB_REPO_OWNER}/${env.GITHUB_REPO_NAME}/issues/${numero}/comments`,
     { method: 'POST', body: JSON.stringify({ body: texto }) },
   );
-  if (!respuesta.ok) {
-    console.warn('[github] no se pudo comentar el issue', numero, respuesta.status);
-    return false;
-  }
-  return true;
+  return respuesta.ok;
 }
 
 /**

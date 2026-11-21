@@ -406,10 +406,20 @@ una persona manda siempre, incluso hacia atrás.
 
 ### El agente
 
-Se ejecuta una sola vez, en `POST /tickets/confirm`, y hace tres cosas: publica
-una hipótesis técnica para el equipo, publica una respuesta para el usuario y
-mueve la incidencia a `analizada`. Las incidencias creadas antes de existir el
-agente se quedan en `enviada` para siempre; es lo esperado.
+Al confirmar el borrador se registra el ticket como `enviada` y el análisis como
+`pendiente`. El Worker prepara la primera respuesta en segundo plano, con hasta
+dos intentos de inferencia de 10 segundos cada uno. Una respuesta útil recoge
+lo que el asistente ha entendido, propone al menos una comprobación concreta
+y pide los datos que falten cuando proceda. El Worker guarda la respuesta y
+marca el análisis como `completado`. El estado pasa de `enviada` a `analizada`
+si el equipo aún no lo ha avanzado.
+
+Si se agotan los intentos, `analisis_estado` pasa a `fallido` y el ticket sigue
+`enviada` si el equipo aún no lo ha avanzado. El historial muestra un acuse que
+confirma la recepción y explica que el asistente no pudo analizar la incidencia.
+Tanto la respuesta inicial como el acuse se guardan en KV antes de copiarse en
+GitHub. Los registros de diagnóstico del agente incluyen el identificador del
+ticket, la fase, el resultado y la categoría de error cuando procede.
 
 ### Marcadores
 
@@ -420,11 +430,12 @@ comentario se distinguen por un marcador HTML en la primera línea
 | Marcador | Qué es | Llega a la app |
 |---|---|---|
 | *(ninguno)* | Hipótesis técnica de la IA | No |
-| `<!-- livestock:respuesta-agente -->` | Respuesta del agente al usuario | Sí, como «Asistente automático» |
+| `<!-- livestock:primera-respuesta -->` | Copia de la primera respuesta o del acuse | Sí, desde KV |
+| `<!-- livestock:respuesta-agente -->` | Respuesta de seguimiento o primera respuesta antigua | Sí, por webhook |
 | `<!-- livestock:mensaje-usuario -->` | Mensaje escrito desde la app | No — ya está en KV |
 
-Son infalsificables porque `limpiarTexto()` borra los comentarios HTML de todo
-lo que escriben el usuario y la IA.
+El Worker escapa el HTML que escriben el usuario y la IA antes de anteponer un
+marcador al comentario de GitHub.
 
 ### Confirmación de la resolución
 

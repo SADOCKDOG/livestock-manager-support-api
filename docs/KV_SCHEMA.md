@@ -72,6 +72,12 @@ original, la descripción estructurada, la posible causa y el estado de análisi
 si faltan, y `[]` para los pasos ausentes. El listado propio conserva sus campos
 de resumen.
 
+Al confirmar un borrador, `analisis_estado` empieza en `pendiente`. El Worker
+persiste el valor final y la primera respuesta en la misma escritura. Una
+respuesta útil pasa el análisis a `completado` y avanza el ticket a `analizada`
+si todavía está `enviada`. Si el análisis termina en `fallido`, la primera
+respuesta contiene un acuse y se conserva el estado del ticket.
+
 ### Tipo `BorradorTicket`
 
 ```typescript

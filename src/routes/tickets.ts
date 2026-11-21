@@ -16,6 +16,7 @@ import {
   estructurarReporte,
   redactarRespuestaInicial,
   redactarRespuestaSeguimiento,
+  registrarResultadoIA,
 } from '../services/ai';
 import {
   cambiarAperturaDelIssue,
@@ -23,7 +24,12 @@ import {
   crearIssue,
   reemplazarEtiquetaDeEstado,
 } from '../services/github';
-import { ACUSE_DE_RESERVA, comentarioDelAgente, comentarioDelUsuario } from '../utils/agente';
+import {
+  ACUSE_DE_RESERVA,
+  comentarioDelAgente,
+  comentarioDelUsuario,
+  comentarioPrimeraRespuesta,
+} from '../utils/agente';
 import { Almacen } from '../services/storage';
 import { requiereLicencia, requiereSesion } from '../middleware/auth';
 import { limitarTickets } from '../middleware/rateLimit';
@@ -45,7 +51,6 @@ import type {
   Ticket,
   Variables,
 } from '../types';
-import { detalleError } from '../utils/errores';
 
 const rutas = new Hono<{ Bindings: Env; Variables: Variables }>();
 
@@ -90,15 +95,8 @@ function componerCuerpoIssue(
 }
 
 /**
- * Todo lo que el agente hace despues de crear el issue.
- *
- * Corre en `waitUntil`, fuera de la respuesta HTTP: son dos llamadas a la IA y
- * a GitHub que sumaban segundos a la espera del movil sin que el usuario gane
- * nada, porque el resultado le llega igualmente por el webhook.
- *
- * Nunca lanza. Si algo falla, el ticket ya esta creado y el mantenedor lo vera
- * en GitHub como siempre: el agente es un extra, no un eslabon del que dependa
- * que la incidencia exista.
+ * Termina el análisis en segundo plano. El estado y la respuesta se escriben
+ * juntos en KV antes de reflejarlos en GitHub.
  */
 async function agenteResponde(
   env: Env,
@@ -106,19 +104,35 @@ async function agenteResponde(
   borrador: BorradorTicket,
   contexto: ContextoApp,
 ): Promise<void> {
-  try {
-    // Si la IA no da nada util se publica el acuse fijo: el usuario merece
-    // saber que su incidencia llego, aunque el modelo se haya caido.
-    const texto = (await redactarRespuestaInicial(env.AI, borrador, contexto)) ?? ACUSE_DE_RESERVA;
-    await comentarIssue(env, numeroIssue, comentarioDelAgente(texto));
+  const id = borrador.ticket_id;
+  const resultado = await redactarRespuestaInicial(env.AI, borrador, contexto)
+    .catch(() => ({ categoria: 'interno' } as const));
+  const categoria = 'categoria' in resultado ? resultado.categoria : undefined;
+  const texto = 'valor' in resultado ? resultado.valor : ACUSE_DE_RESERVA;
+  const analisis = categoria ? 'fallido' : 'completado';
 
-    // La etiqueta va DESPUES del comentario. Al reves, el webhook del
-    // etiquetado llegaria primero y el usuario veria «analizada» un rato antes
-    // de tener nada que leer.
-    await reemplazarEtiquetaDeEstado(env, numeroIssue, 'estado:enviada', 'estado:analizada');
-  } catch (e) {
-    console.warn('[tickets] el agente no pudo responder al issue', numeroIssue, detalleError(e));
+  let ticket: Ticket | null;
+  try {
+    ticket = await new Almacen(env.TICKETS_KV).guardarPrimeraRespuesta(
+      id, { autor: 'ia', texto, fecha: new Date().toISOString() }, analisis,
+    );
+  } catch {
+    registrarResultadoIA(id, 'primera_respuesta', 'fallido', 'persistencia');
+    return;
   }
+  if (!ticket) return;
+
+  registrarResultadoIA(id, 'primera_respuesta', analisis, categoria);
+  try {
+    const comentario = comentarioPrimeraRespuesta(limpiarTexto(texto, 20_000));
+    const publicado = await comentarIssue(env, numeroIssue, comentario);
+    const debeEtiquetar = analisis === 'completado' && ticket.estado === 'analizada';
+    if (publicado && (!debeEtiquetar ||
+      await reemplazarEtiquetaDeEstado(env, numeroIssue, 'estado:enviada', 'estado:analizada'))) return;
+  } catch {
+    // El resultado ya está disponible en la app aunque falle la copia en GitHub.
+  }
+  registrarResultadoIA(id, 'primera_respuesta', 'fallido', 'github');
 }
 
 /**
@@ -151,12 +165,6 @@ async function agenteSigue(
   ticket: Ticket,
 ): Promise<void> {
   if (ticket.github_issue_number === null) return;
-  console.info('[tickets] inicia seguimiento automatico', {
-    ticket_id: ticket.ticket_id,
-    issue: ticket.github_issue_number,
-    estado: ticket.estado,
-    respuestas: (ticket.respuestas ?? []).length,
-  });
   try {
     const hilo = (ticket.respuestas ?? []).map((r) => ({
       autor: r.autor,
@@ -165,15 +173,10 @@ async function agenteSigue(
 
     const decision = await redactarRespuestaSeguimiento(
       env.AI,
+      ticket.ticket_id,
       hilo,
       ticket.estado === 'curso',
     );
-    console.info('[tickets] seguimiento automatico decidido', {
-      ticket_id: ticket.ticket_id,
-      issue: ticket.github_issue_number,
-      tiene_texto: Boolean(decision.texto),
-      resuelta: decision.resuelta,
-    });
     if (!decision.texto) return;
 
     const comentarioPublicado = await comentarIssue(
@@ -181,26 +184,27 @@ async function agenteSigue(
       ticket.github_issue_number,
       comentarioDelAgente(decision.texto),
     );
-    console.info('[tickets] respuesta automatica publicada', {
-      ticket_id: ticket.ticket_id,
-      issue: ticket.github_issue_number,
-      aceptado: comentarioPublicado,
-    });
 
     // Lo que deja el cierre propuesto: el estado no lo mueve una persona ya.
     const atendidoPorPersona = ticket.estado === 'revision' || ticket.estado === 'curso';
     const estadoObjetivo = decision.resuelta && !atendidoPorPersona ? 'resuelta' : ticket.estado;
 
     if (estadoObjetivo !== ticket.estado) {
-      await reemplazarEtiquetaDeEstado(
+      const etiquetada = await reemplazarEtiquetaDeEstado(
         env,
         ticket.github_issue_number,
         etiquetaDeEstado(ticket.estado),
         etiquetaDeEstado(estadoObjetivo),
       );
+      if (!etiquetada) {
+        registrarResultadoIA(ticket.ticket_id, 'seguimiento', 'fallido', 'github');
+        return;
+      }
     }
-  } catch (e) {
-    console.warn('[tickets] el agente no pudo seguir al issue', ticket.github_issue_number, detalleError(e));
+    registrarResultadoIA(ticket.ticket_id, 'seguimiento', comentarioPublicado ? 'completado' : 'fallido',
+      comentarioPublicado ? undefined : 'github');
+  } catch {
+    registrarResultadoIA(ticket.ticket_id, 'seguimiento', 'fallido', 'github');
   }
 }
 
@@ -308,26 +312,21 @@ rutas.post('/confirm', requiereSesion, requiereLicencia, limitarTickets, async (
       cuerpo: componerCuerpoIssue(descripcion, pasos, contexto, ticketId),
       severidad,
     });
-  } catch (e) {
-    console.error('[tickets] fallo al crear el issue:', detalleError(e));
+  } catch {
+    registrarResultadoIA(ticketId, 'primera_respuesta', 'fallido', 'github');
     return c.json({ error: 'No se pudo registrar la incidencia. Intentalo de nuevo.' }, 502);
   }
 
   // La hipotesis de la IA va aparte, como comentario: no es un diagnostico
   // confirmado y no debe leerse como parte del reporte del usuario.
   if (causa) {
-    await comentarIssue(
+    const publicada = await comentarIssue(
       c.env,
       numeroIssue,
       `**Hipotesis generada automaticamente** (sin verificar):\n\n${limpiarTexto(causa, LIMITES.causa)}`,
-    );
+    ).catch(() => false);
+    if (!publicada) registrarResultadoIA(ticketId, 'borrador', 'fallido', 'github');
   }
-
-  // El agente lee, contesta y marca la incidencia como analizada. Va en
-  // segundo plano; la respuesta al movil no espera por el.
-  c.executionCtx.waitUntil(
-    agenteResponde(c.env, numeroIssue, { ...borrador, titulo, descripcion, pasos_reproduccion: pasos }, contexto),
-  );
 
   const ahora = new Date().toISOString();
   const ticket: Ticket = {
@@ -349,6 +348,10 @@ rutas.post('/confirm', requiereSesion, requiereLicencia, limitarTickets, async (
   await almacen.guardarTicket(ticket);
   await almacen.incrementarContadorDelDia(usuario.user_id);
   await almacen.borrarBorrador(ticketId);
+
+  c.executionCtx.waitUntil(
+    agenteResponde(c.env, numeroIssue, { ...borrador, titulo, descripcion, pasos_reproduccion: pasos }, contexto),
+  );
 
   // El numero de issue no se devuelve: el usuario nunca ve GitHub.
   return c.json({
@@ -467,11 +470,6 @@ rutas.post('/:id/responder', requiereSesion, async (c) => {
   // El agente lee el hilo, contesta y, si la conversacion ya lo evidencia,
   // propone el cierre. Va en segundo plano; la respuesta al movil no espera.
   if (actualizado && actualizado.github_issue_number !== null && !actualizado.confirmada_at) {
-    console.info('[tickets] programa seguimiento automatico', {
-      ticket_id: actualizado.ticket_id,
-      issue: actualizado.github_issue_number,
-      respuestas: (actualizado.respuestas ?? []).length,
-    });
     c.executionCtx.waitUntil(agenteSigue(c.env, actualizado));
   }
 

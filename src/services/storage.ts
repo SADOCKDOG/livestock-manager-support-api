@@ -19,6 +19,7 @@
 import { RANGO_ESTADO } from '../types';
 import type {
   BorradorTicket,
+  EstadoAnalisis,
   EstadoTicket,
   RespuestaTicket,
   Ticket,
@@ -207,10 +208,11 @@ export class Almacen {
   async anadirRespuesta(
     ticketId: string,
     respuesta: RespuestaTicket | null,
-    cambios: { estado?: EstadoTicket; confirmada?: boolean } = {},
+    cambios: { estado?: EstadoTicket; confirmada?: boolean; analisis?: Exclude<EstadoAnalisis, 'pendiente'> } = {},
   ): Promise<Ticket | null> {
     const ticket = await this.obtenerTicket(ticketId);
     if (!ticket) return null;
+    if (cambios.analisis && ticket.analisis_estado !== 'pendiente') return null;
     if (respuesta) {
       const respuestas = ticket.respuestas ?? [];
       respuestas.push(respuesta);
@@ -230,9 +232,31 @@ export class Almacen {
       ticket.confirmada_at = new Date().toISOString();
       if (!ticket.cerrada_at) ticket.cerrada_at = ticket.confirmada_at;
     }
+    if (cambios.analisis) {
+      ticket.analisis_estado = cambios.analisis;
+      if (cambios.analisis === 'completado' && ticket.estado === 'enviada') {
+        ticket.estado = 'analizada';
+      }
+    }
     ticket.updated_at = new Date().toISOString();
     await this.kv.put('ticket:' + ticketId, JSON.stringify(ticket));
     return ticket;
+  }
+
+  async guardarPrimeraRespuesta(
+    ticketId: string,
+    respuesta: RespuestaTicket,
+    analisis: Exclude<EstadoAnalisis, 'pendiente'>,
+  ): Promise<Ticket | null> {
+    try {
+      return await this.anadirRespuesta(ticketId, respuesta, { analisis });
+    } catch (error) {
+      // Una respuesta inmediata puede coincidir con el límite de KV de una
+      // escritura por segundo y clave. Releer el ticket antes de reintentar.
+      if (!(error instanceof Error) || !/\b429\b/.test(error.message)) throw error;
+      await new Promise<void>((resolve) => setTimeout(resolve, 1_100));
+      return this.anadirRespuesta(ticketId, respuesta, { analisis });
+    }
   }
 
   /**
