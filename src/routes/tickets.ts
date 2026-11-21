@@ -496,10 +496,10 @@ rutas.post('/:id/responder', requiereSesion, async (c) => {
   if (!texto) return c.json({ error: 'El mensaje esta vacio' }, 400);
 
   const almacen = new Almacen(c.env.TICKETS_KV);
-  const ticket = await almacen.obtenerTicketBase(id).catch(() => undefined);
+  const ticket = await almacen.obtenerTicketConEstado(id, usuario.user_id).catch(() => undefined);
   if (ticket === undefined) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
   // Mismo 404 que en el detalle: no se filtra que la incidencia exista.
-  if (!ticket || ticket.user_id !== usuario.user_id) {
+  if (!ticket) {
     return c.json({ error: 'Incidencia no encontrada' }, 404);
   }
   if (ticket.github_issue_number === null) {
@@ -574,9 +574,9 @@ rutas.post('/:id/confirmar', requiereSesion, async (c) => {
   if (!id) return c.json({ error: 'Falta el identificador' }, 400);
 
   const almacen = new Almacen(c.env.TICKETS_KV);
-  const ticket = await almacen.obtenerTicketBase(id).catch(() => undefined);
+  const ticket = await almacen.obtenerTicketConEstado(id, usuario.user_id).catch(() => undefined);
   if (ticket === undefined) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
-  if (!ticket || ticket.user_id !== usuario.user_id) {
+  if (!ticket) {
     return c.json({ error: 'Incidencia no encontrada' }, 404);
   }
   if (ticket.estado !== 'resuelta') {

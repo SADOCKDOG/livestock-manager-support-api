@@ -164,7 +164,7 @@ async function escenario(t: TestContext, opciones: {
     if (opciones.rechazarComentario && ruta.endsWith('/comments')) {
       return new Response(`${detallePrivado} ${credencialPrivada}`, { status: 502 });
     }
-    if (/^\/repos\/pruebas\/soporte\/issues\/\d+\//.test(ruta)) return new Response(null, { status: 204 });
+    if (/^\/repos\/pruebas\/soporte\/issues\/\d+(?:\/|$)/.test(ruta)) return new Response(null, { status: 204 });
     throw new Error('Petición inesperada en la prueba local');
   });
   t.after(async () => { await Promise.all(pendientes); });
@@ -1201,4 +1201,121 @@ test('un reenvío sin fecha conserva su clave y no desplaza una decisión fechad
   assert.equal((await enviarEventoGitHub('issues', enviada, entrega)).status, 200);
   assert.equal((await detalle(id)).estado, 'analizada');
   assert.equal([...valores.keys()].filter(clave => clave.startsWith('estado-inicial:')).length, 2);
+});
+
+test('reafirmar revisión desde una réplica obsoleta conserva el mensaje concurrente', async (t) => {
+  const { crearBorrador, solicitar, detalle, enviarEventoGitHub, kv, pendientes } = await escenario(t);
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  const ficha = `ticket:${id}`;
+  assert.equal((await enviarEventoGitHub('issues', datosEtiquetaHumana('revision', '2026-11-21T10:00:01Z'))).status, 200);
+  assert.equal((await detalle(id)).estado, 'revision');
+  const fotoAnterior = await kv.get(ficha, 'json');
+  const mensaje = 'Datos aportados mientras se revisaba.';
+  assert.equal((await solicitar(`/tickets/${id}/responder`, { texto: mensaje })).status, 200);
+  const fichaConRespuesta = await kv.get(ficha, 'json');
+  const leer = kv.get;
+  let replicaObsoleta = true;
+  t.mock.method(kv, 'get', async (clave: string | string[], tipo?: string) =>
+    replicaObsoleta && clave === ficha ? structuredClone(fotoAnterior) : leer(clave, tipo));
+
+  assert.equal((await enviarEventoGitHub('issues', datosEtiquetaHumana('revision', '2026-11-21T10:00:03Z'))).status, 200);
+  replicaObsoleta = false;
+  assert.deepEqual(await kv.get(ficha, 'json'), fichaConRespuesta);
+  const ticket = await detalle(id);
+  assert.equal(ticket.estado, 'revision');
+  assert.ok(ticket.respuestas?.some(respuesta => respuesta.autor === 'usuario' && respuesta.texto === mensaje));
+});
+
+test('la secuencia revisión, enviada y analizada aplica el análisis ya completado', async (t) => {
+  const { crearBorrador, solicitar, detalle, enviarEventoGitHub, pendientes } = await escenario(t);
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  const secuencia = [
+    datosEtiquetaHumana('revision', '2026-11-21T10:00:01Z'),
+    datosEtiquetaHumana('enviada', '2026-11-21T10:00:02Z'),
+    datosEtiquetaHumana('analizada', '2026-11-21T10:00:03Z'),
+  ];
+  for (const datos of secuencia) {
+    assert.equal((await enviarEventoGitHub('issues', datos)).status, 200);
+    assert.equal((await detalle(id)).estado, datos.label.name.slice('estado:'.length));
+    if (datos.label.name === 'estado:enviada') {
+      const eco = datosEtiquetaHumana('analizada', '2026-11-21T10:00:04Z');
+      eco.sender.type = 'Bot';
+      assert.equal((await enviarEventoGitHub('issues', eco)).status, 200);
+      assert.equal((await detalle(id)).estado, 'enviada');
+    }
+  }
+  const { tickets } = await (await solicitar('/tickets')).json();
+  assert.equal(tickets[0].estado, 'analizada');
+  assert.equal(tickets[0].respuestas, 1);
+});
+
+test('las etiquetas avanzadas concurrentes conservan la conversación y el cierre ante entregas tardías', async (t) => {
+  const { crearBorrador, solicitar, detalle, enviarEventoGitHub, kv, pendientes } = await escenario(t);
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  const ficha = `ticket:${id}`;
+  const fotoAnterior = await kv.get(ficha, 'json');
+  const mensaje = 'Respuesta del usuario antes de recibir las etiquetas.';
+  assert.equal((await solicitar(`/tickets/${id}/responder`, { texto: mensaje })).status, 200);
+  const fichaConRespuesta = await kv.get(ficha, 'json');
+  const leer = kv.get;
+  let replicaObsoleta = false;
+  t.mock.method(kv, 'get', async (clave: string | string[], tipo?: string) =>
+    replicaObsoleta && clave === ficha ? structuredClone(fotoAnterior) : leer(clave, tipo));
+
+  const estados = ['revision', 'curso', 'resuelta'];
+  for (const [i, estado] of estados.entries()) {
+    replicaObsoleta = true;
+    const datos = datosEtiquetaHumana(estado, `2026-11-21T10:00:0${i + 1}Z`);
+    assert.equal((await enviarEventoGitHub('issues', datos)).status, 200);
+    replicaObsoleta = false;
+    assert.equal((await detalle(id)).estado, estado);
+    assert.deepEqual(await kv.get(ficha, 'json'), fichaConRespuesta);
+  }
+  const cerrada = (await detalle(id)).cerrada_at;
+  assert.ok(cerrada);
+  for (const [estado, fechaEvento] of [
+    ['revision', '2026-11-21T10:00:01Z'],
+    ['curso', '2026-11-21T10:00:03Z'],
+    ['revision', undefined],
+  ] as const) {
+    assert.equal((await enviarEventoGitHub('issues', datosEtiquetaHumana(estado, fechaEvento))).status, 200);
+  }
+  const ticket = await detalle(id);
+  assert.equal(ticket.estado, 'resuelta');
+  assert.equal(ticket.cerrada_at, cerrada);
+  assert.ok(ticket.respuestas?.some(respuesta => respuesta.autor === 'usuario' && respuesta.texto === mensaje));
+  assert.equal((await solicitar(`/tickets/${id}/confirmar`, {})).status, 200);
+  const confirmada = await detalle(id);
+  assert.ok(confirmada.confirmada_at);
+  assert.equal(confirmada.cerrada_at, cerrada);
+
+  const reabierta = await solicitar(`/tickets/${id}/responder`, { texto: 'El problema sigue ocurriendo.' });
+  assert.equal(reabierta.status, 200);
+  assert.equal((await reabierta.json()).estado, 'revision');
+  const trasReabrir = await detalle(id);
+  assert.equal(trasReabrir.estado, 'revision');
+  assert.equal(trasReabrir.cerrada_at, null);
+  assert.equal(trasReabrir.confirmada_at, null);
+  assert.equal(trasReabrir.respuestas?.length, 3);
+});
+
+test('una revisión sin fecha o reenviada no desplaza enviada fechada', async (t) => {
+  const { crearBorrador, solicitar, detalle, enviarEventoGitHub, pendientes } = await escenario(t);
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  assert.equal((await enviarEventoGitHub('issues', datosEtiquetaHumana('revision', '2026-11-21T10:00:01Z'))).status, 200);
+  assert.equal((await enviarEventoGitHub('issues', datosEtiquetaHumana('enviada', '2026-11-21T10:00:02Z'))).status, 200);
+  const sinFecha = datosEtiquetaHumana('revision');
+  const entrega = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa';
+  assert.equal((await enviarEventoGitHub('issues', sinFecha, entrega)).status, 200);
+  assert.equal((await detalle(id)).estado, 'enviada');
+  assert.equal((await enviarEventoGitHub('issues', sinFecha, entrega)).status, 200);
+  assert.equal((await detalle(id)).estado, 'enviada');
 });

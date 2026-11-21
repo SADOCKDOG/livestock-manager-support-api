@@ -33,7 +33,7 @@ interface Usuario {
 | `ticket:<ticket_id>` | `Ticket` (JSON) | — | Ficha base con estado y mensajes del equipo y del usuario |
 | `analisis:<ticket_id>` | `ResultadoAnalisis` (JSON) | — | Resultado final y primera respuesta automática |
 | `analisis-reserva:<ticket_id>` | `ResultadoAnalisis` (JSON) | — | Acuse persistente y `fallido` cuando falta el resultado principal |
-| `estado-inicial:<usuario>:<ticket_id>:<orden>:<entrega>:<estado>` | `1` (texto) | — | Intención humana de poner `enviada` o `analizada` |
+| `estado-inicial:<usuario>:<ticket_id>:<orden>:<entrega>:<estado>` | `1` (texto) | — | Cambio de estado recibido en una entrega sin respuesta |
 | `confirmacion:<ticket_id>` | `ConfirmacionPendiente` (JSON) | 86400 s (24 h) | Ficha y contexto confirmados si GitHub ya abrió el issue y falló la escritura de la ficha |
 | `issue:<numero>` | `ticket_id` (texto) | — | Mapeo número de issue GitHub → ticket (para el webhook) |
 | `ticket-usuario:<user_id_codificado>:<orden>:<ticket_id>` | `ticket_id` (texto) | — | Entrada de historial independiente, orden lexicográfico de más reciente a más antigua |
@@ -87,23 +87,24 @@ El Worker escribe el resultado y la primera respuesta juntos en
 `analisis:<ticket_id>` y los combina con la ficha al consultar la incidencia.
 Así, los webhooks pueden modificar la ficha sin sobrescribir la primera
 respuesta. Una respuesta útil muestra `completado` y `analizada` si el ticket
-sigue en su estado inicial. Las etiquetas humanas `enviada` y `analizada` se
-escriben como entregas separadas, sin tocar la ficha. Una intención
-`enviada` puede volver desde `revision` o `curso` si su fecha es estrictamente
-posterior a `estado_desde`. Ese campo interno recoge en milisegundos el
-momento del último estado de la ficha. La consulta usa `updated_at` como
-referencia conservadora en fichas anteriores que carecen del campo.
-La intención `analizada` queda registrada aunque todavía falte leer el
-resultado completado, y `resuelta` conserva su prioridad.
+sigue en su estado inicial. Las entregas de GitHub que solo cambian estado
+escriben una entrada separada de la ficha. La API aplica esas entradas
+cronológicamente a partir del estado base. Así puede proyectar
+`revision → enviada → analizada` y proteger la resolución ante una
+etiqueta antigua. El espejo automático de `analizada` en GitHub conserva
+la decisión humana posterior. Las rutas de responder y confirmar resolución
+consultan también el estado proyectado.
 
-Para ordenar las intenciones se usa `issue.updated_at`. Una entrega sin
-fecha usa una clave estable y queda por detrás de las fechadas. El
-identificador de entrega evita duplicar claves al reenviar un evento.
-Si las marcas de tiempo coinciden, permanece el estado avanzado o se
-prefiere `analizada` entre las intenciones que compiten por un estado
-inicial. Esa regla no presupone un orden de origen dentro del empate.
-El listado agrupa las lecturas por prefijo de usuario. Si no hay entregas
-visibles, conserva el indicador `enviada_manual` de fichas antiguas.
+`estado_desde` recoge en milisegundos la fecha del estado escrito con un
+comentario o una reapertura desde la app. La consulta usa `updated_at`
+como referencia en fichas antiguas avanzadas que carecen del campo. Para
+entregas sin respuesta se usa la fecha de GitHub, con `issue.closed_at` cuando
+está disponible para un issue cerrado. Una entrega sin fecha usa una clave
+estable y queda por detrás de cualquier estado fechado. El identificador de
+entrega evita duplicar claves al reenviar un evento. En empate se conserva el
+estado de mayor rango. Esta preferencia no indica el orden real de GitHub.
+El listado agrupa las lecturas por usuario y conserva las claves del esquema
+anterior y el indicador `enviada_manual` de fichas antiguas.
 
 El resultado `fallido` conserva el estado del ticket y aporta un acuse. Si
 las tres escrituras del resultado fallan, el Worker intenta dejar ese acuse en

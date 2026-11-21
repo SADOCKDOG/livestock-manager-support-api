@@ -29,6 +29,7 @@ const ETIQUETA_A_ESTADO: Record<string, EstadoTicket> = {
 /** Lo que se lee de un comentario. El resto del payload no interesa. */
 interface Comentario {
   body?: string;
+  created_at?: string;
   user?: { login?: string; type?: string };
 }
 
@@ -38,6 +39,7 @@ interface PayloadIssue {
     number?: number;
     state?: string;
     updated_at?: string;
+    closed_at?: string | null;
     labels?: Array<{ name?: string }>;
   };
   label?: { name?: string };
@@ -190,31 +192,25 @@ rutas.post('/github', async (c) => {
   }
 
   const etiqueta = payload.label?.name;
-  const etiquetadoManual = evento === 'issues' && payload.action === 'labeled'
-    && payload.issue?.state === 'open' && payload.sender?.type === 'User';
-  const estadoDeEtiqueta = etiquetadoManual && etiqueta ? ETIQUETA_A_ESTADO[etiqueta] : undefined;
-  const entrega = c.req.header('X-GitHub-Delivery') ?? '';
-  const fecha = Date.parse(payload.issue?.updated_at ?? '');
-  const fechaEstado = Number.isFinite(fecha) ? fecha : undefined;
-  const etiquetaManual = estadoDeEtiqueta === 'enviada' || estadoDeEtiqueta === 'analizada' ? {
-    estado: estadoDeEtiqueta,
-    // Una entrega sin fecha ocupa siempre la misma clave y no gana a una fechada.
-    fecha: fechaEstado ?? 0,
-    entrega: /^[0-9a-f-]{36}$/i.test(entrega) ? entrega.toLowerCase() : '',
-  } as const : undefined;
+  const etiquetado = evento === 'issues' && payload.action === 'labeled' && payload.issue?.state === 'open';
+  const estadoDeEtiqueta = etiquetado && etiqueta ? ETIQUETA_A_ESTADO[etiqueta] : undefined;
   const estado = estadoDeEtiqueta ?? estadoDesdePayload(payload, evento);
   const respuesta = respuestaDesdePayload(payload, evento);
-  const reafirmaEstado = (estado === 'revision' || estado === 'curso') &&
-    (estadoDeEtiqueta === estado || respuesta?.autor === 'equipo');
-  if (!estado && !respuesta) return c.json({ ok: true, ignorado: 'sin cambios' });
+  const cambiaEstado = evento === 'issues' && ['labeled', 'unlabeled', 'closed', 'reopened'].includes(payload.action ?? '');
+  if (!respuesta && (!estado || !cambiaEstado)) return c.json({ ok: true, ignorado: 'sin cambios' });
+
+  const entrega = c.req.header('X-GitHub-Delivery') ?? '';
+  const fechaCierre = payload.issue?.state === 'closed' ? payload.issue.closed_at : undefined;
+  const fechaComentario = respuesta ? payload.comment?.created_at : undefined;
+  const fecha = Date.parse(fechaComentario ?? fechaCierre ?? payload.issue?.updated_at ?? '');
 
   const almacen = new Almacen(c.env.TICKETS_KV);
   const ticket = await almacen.aplicarEventoDeIssue(numero, {
     estado: estado ?? undefined,
-    fechaEstado,
-    reafirmaEstado,
+    fechaEstado: Number.isFinite(fecha) ? fecha : undefined,
+    entrega: /^[0-9a-f-]{36}$/i.test(entrega) ? entrega.toLowerCase() : '',
+    analizadaExplicita: estadoDeEtiqueta === 'analizada' && payload.sender?.type === 'User',
     respuesta: respuesta ?? undefined,
-    etiquetaManual,
   }).catch(() => undefined);
   if (ticket === undefined) return c.json({ error: 'El seguimiento no está disponible temporalmente.' }, 503);
 

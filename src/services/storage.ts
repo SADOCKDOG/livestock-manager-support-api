@@ -7,7 +7,7 @@
  *   ticket:<ticket_id>        -> Ticket (incluye las respuestas del equipo)
  *   analisis:<ticket_id>      -> resultado y primera respuesta automáticos
  *   analisis-reserva:<id>     -> fallo de persistencia de la primera respuesta
- *   estado-inicial:<usuario>:<id>:<orden>:<entrega>:<estado> -> intención humana inicial
+ *   estado-inicial:<usuario>:<id>:<orden>:<entrega>:<estado> -> cambio de estado sin respuesta
  *   confirmacion:<ticket_id>  -> comprobante si GitHub abrió el issue pero falló la ficha
  *   issue:<numero>            -> ticket_id          (para el webhook)
  *   ticket-usuario:<usuario>:<orden>:<id> -> índice de historial por ticket
@@ -47,9 +47,7 @@ interface ResultadoAnalisis {
 }
 
 type TicketBase = Ticket & { enviada_manual?: true; analisis_desde?: string; estado_desde?: number };
-type EstadoInicial = 'enviada' | 'analizada';
-type IntencionEstadoInicial = { estado: EstadoInicial; fecha: number };
-type EntregaEstadoInicial = IntencionEstadoInicial & { entrega: string };
+type CambioDeEstado = { estado: EstadoTicket; fecha: number };
 
 export interface ConfirmacionPendiente {
   ticket: Ticket & { github_issue_number: number; descripcion: string; pasos_reproduccion: string[] };
@@ -70,43 +68,66 @@ function ordenCronologicoInverso(fecha: number): string {
   return String(Number.MAX_SAFE_INTEGER - Math.max(0, fecha || 0)).padStart(16, '0');
 }
 
-function prefijoEstadoInicial(userId: string): string {
+function prefijoCambiosDeEstado(userId: string): string {
   return `estado-inicial:${encodeURIComponent(userId)}:`;
 }
 
-function estadoConIntencion(
-  ticket: TicketBase,
-  analisis: EstadoAnalisis | undefined,
-  intencion: IntencionEstadoInicial | null,
-): EstadoTicket {
-  if (ticket.estado === 'resuelta') return ticket.estado;
-  if (ticket.estado === 'revision' || ticket.estado === 'curso') {
-    const desde = ticket.estado_desde ?? Date.parse(ticket.updated_at);
-    return intencion?.estado === 'enviada' && intencion.fecha > desde ? 'enviada' : ticket.estado;
+function fechaEstadoEnFicha(ticket: TicketBase): number | undefined {
+  return ticket.estado_desde ?? (RANGO_ESTADO[ticket.estado] > RANGO_ESTADO.analizada
+    ? Date.parse(ticket.updated_at) || 0
+    : undefined);
+}
+
+function proyectarEstado(
+  ticket: TicketBase, analisis: EstadoAnalisis | undefined, cambios: CambioDeEstado[],
+): Pick<Ticket, 'estado' | 'cerrada_at' | 'confirmada_at' | 'updated_at'> {
+  let estado = ticket.estado === 'enviada' && !ticket.enviada_manual && analisis === 'completado'
+    ? 'analizada'
+    : ticket.estado;
+  let cerrada_at = ticket.estado === 'resuelta' ? ticket.cerrada_at : null;
+  let updated_at = ticket.updated_at;
+  const desde = fechaEstadoEnFicha(ticket);
+  const hayFecha = cambios.some(cambio => cambio.fecha > 0);
+  // El registro permite aplicar toda la secuencia, incluido un regreso
+  // explícito a enviada seguido de analizada.
+  for (const cambio of [...cambios].sort((a, b) => a.fecha - b.fecha)) {
+    if (cambio.fecha === 0 && (hayFecha || desde !== undefined)) continue;
+    if (desde !== undefined && (cambio.fecha < desde ||
+      (cambio.fecha === desde && RANGO_ESTADO[cambio.estado] <= RANGO_ESTADO[estado]))) continue;
+    if (cambio.estado === 'analizada' && (RANGO_ESTADO[estado] > RANGO_ESTADO.analizada ||
+      (analisis !== 'completado' && analisis !== undefined))) continue;
+    if (cambio.estado === 'enviada' && estado === 'resuelta') continue;
+    const fecha = cambio.fecha ? new Date(cambio.fecha).toISOString() : ticket.updated_at;
+    cerrada_at = cambio.estado === 'resuelta' ? cerrada_at ?? fecha : null;
+    estado = cambio.estado;
+    if (fecha > updated_at) updated_at = fecha;
   }
-  if (intencion?.estado === 'enviada' || (!intencion && ticket.enviada_manual)) return 'enviada';
-  if (analisis === 'completado' || (intencion?.estado === 'analizada' && analisis === undefined)) return 'analizada';
-  return ticket.estado;
+  return {
+    estado,
+    cerrada_at,
+    confirmada_at: cerrada_at && ticket.confirmada_at && ticket.confirmada_at >= cerrada_at
+      ? ticket.confirmada_at
+      : null,
+    updated_at,
+  };
 }
 
 function componerTicket(
   ticket: TicketBase,
   resultado: ResultadoAnalisis | null,
-  intencion: IntencionEstadoInicial | null,
+  cambios: CambioDeEstado[],
 ): Ticket {
-  const estado = estadoConIntencion(ticket, resultado?.analisis_estado ?? ticket.analisis_estado, intencion);
-  const fechaIntencion = intencion ? new Date(intencion.fecha).toISOString() : '';
-  const updated_at = fechaIntencion > ticket.updated_at ? fechaIntencion : ticket.updated_at;
-  if (!resultado) return { ...ticket, estado, updated_at };
+  const estado = proyectarEstado(ticket, resultado?.analisis_estado ?? ticket.analisis_estado, cambios);
+  if (!resultado) return { ...ticket, ...estado };
   const { analisis_estado, respuesta } = resultado;
   const respuestas = [...(ticket.respuestas ?? []), respuesta]
     .sort((a, b) => a.fecha.localeCompare(b.fecha))
     .slice(-50);
   return {
     ...ticket,
+    ...estado,
     analisis_estado,
-    estado,
-    updated_at: respuesta.fecha > updated_at ? respuesta.fecha : updated_at,
+    updated_at: respuesta.fecha > estado.updated_at ? respuesta.fecha : estado.updated_at,
     respuestas,
   };
 }
@@ -245,24 +266,23 @@ export class Almacen {
       this.guardarReservaVencida(ticket);
   }
 
-  private async guardarIntencionEstadoInicial(ticket: TicketBase, intencion: EntregaEstadoInicial): Promise<void> {
-    const orden = ordenCronologicoInverso(intencion.fecha);
-    const prefijo = prefijoEstadoInicial(ticket.user_id);
+  private async guardarCambioDeEstado(ticket: TicketBase, cambio: CambioDeEstado, entrega: string): Promise<void> {
+    const orden = ordenCronologicoInverso(cambio.fecha);
+    const prefijo = prefijoCambiosDeEstado(ticket.user_id);
     const id = encodeURIComponent(ticket.ticket_id);
-    const clave = `${prefijo}${id}:${orden}:${intencion.entrega}:${intencion.estado}`;
+    const clave = `${prefijo}${id}:${orden}:${entrega}:${cambio.estado}`;
     // Repetir una entrega escribe la misma clave y nunca el valor de la ficha.
     await reintentarEscritura(async () => {
       if ((await this.kv.get(clave, 'text')) !== '1') await this.kv.put(clave, '1');
     });
   }
 
-  private async leerIntencionesEstadoInicial(
+  private async leerCambiosDeEstado(
     userId: string, tickets: TicketBase[],
-  ): Promise<Map<string, IntencionEstadoInicial>> {
-    const prefijoUsuario = prefijoEstadoInicial(userId);
-    const pendientes = new Map(tickets.filter(ticket => ticket.estado !== 'resuelta')
-      .map(ticket => [encodeURIComponent(ticket.ticket_id), ticket.ticket_id]));
-    const intenciones = new Map<string, IntencionEstadoInicial>();
+  ): Promise<Map<string, CambioDeEstado[]>> {
+    const prefijoUsuario = prefijoCambiosDeEstado(userId);
+    const pendientes = new Map(tickets.map(ticket => [encodeURIComponent(ticket.ticket_id), ticket]));
+    const porTicket = new Map<string, CambioDeEstado[]>();
     const unico = pendientes.size === 1 ? pendientes.keys().next().value : undefined;
     const prefix = unico === undefined ? prefijoUsuario : `${prefijoUsuario}${unico}:`;
     let cursor: string | undefined;
@@ -271,51 +291,62 @@ export class Almacen {
       const pagina = await this.kv.list({ prefix, limit: 1_000, cursor });
       for (const { name } of pagina.keys) {
         const [id, orden, , estado] = name.slice(prefijoUsuario.length).split(':');
-        if (!id || (estado !== 'enviada' && estado !== 'analizada')) continue;
+        if (!id || !estado || !Object.hasOwn(RANGO_ESTADO, estado)) continue;
         // Las claves agrupan cada ticket y ordenan por fecha descendente.
         if (grupoAnterior !== id && grupoAnterior) pendientes.delete(grupoAnterior);
         grupoAnterior = id;
-        const ticketId = pendientes.get(id);
+        const ticket = pendientes.get(id);
         const fecha = Number.MAX_SAFE_INTEGER - Number(orden);
-        if (ticketId === undefined || !Number.isFinite(fecha)) continue;
-
-        const anterior = intenciones.get(ticketId);
-        if (anterior && fecha < anterior.fecha) {
+        if (!ticket || !Number.isFinite(fecha)) continue;
+        const desde = fechaEstadoEnFicha(ticket);
+        if (desde !== undefined && fecha < desde) {
           pendientes.delete(id);
           continue;
         }
-        // Una fecha idéntica no establece qué evento precedió al otro.
-        if (!anterior || estado === 'analizada') intenciones.set(ticketId, { estado, fecha });
+        const estadoValido = estado as EstadoTicket;
+        const cambios = porTicket.get(ticket.ticket_id) ?? [];
+        const anterior = cambios.at(-1);
+        // Una fecha idéntica no establece orden. Conservamos el estado más avanzado.
+        if (!anterior || anterior.fecha !== fecha) cambios.push({ estado: estadoValido, fecha });
+        else if (RANGO_ESTADO[estadoValido] > RANGO_ESTADO[anterior.estado]) anterior.estado = estadoValido;
+        porTicket.set(ticket.ticket_id, cambios);
       }
       if (pagina.list_complete) break;
       cursor = pagina.cursor;
     }
-    return intenciones;
+    return porTicket;
   }
 
-  private async leerIntencionEstadoInicial(ticket: TicketBase): Promise<IntencionEstadoInicial | null> {
-    const intenciones = await this.leerIntencionesEstadoInicial(ticket.user_id, [ticket]);
-    return intenciones.get(ticket.ticket_id) ?? null;
+  private async leerCambiosDelTicket(ticket: TicketBase): Promise<CambioDeEstado[]> {
+    const cambios = await this.leerCambiosDeEstado(ticket.user_id, [ticket]);
+    return cambios.get(ticket.ticket_id) ?? [];
   }
 
   private async agregarResultadoAnalisis(ticket: TicketBase): Promise<Ticket> {
-    const [resultado, intencion] = await Promise.all([
+    const [resultado, cambios] = await Promise.all([
       this.leerResultadoAnalisis(ticket),
-      this.leerIntencionEstadoInicial(ticket),
+      this.leerCambiosDelTicket(ticket),
     ]);
-    return componerTicket(ticket, resultado, intencion);
+    return componerTicket(ticket, resultado, cambios);
   }
 
   async admiteEtiquetaAnalizada(ticketId: string): Promise<boolean | null> {
     const ticket = await this.obtenerTicketBase(ticketId);
     if (!ticket) return null;
     return ticket.estado === 'enviada' &&
-      estadoConIntencion(ticket, 'completado', await this.leerIntencionEstadoInicial(ticket)) === 'analizada';
+      proyectarEstado(ticket, 'completado', await this.leerCambiosDelTicket(ticket)).estado === 'analizada';
   }
 
   async obtenerTicket(ticketId: string, userId: string): Promise<Ticket | null> {
     const ticket = await this.obtenerTicketBase(ticketId);
     return ticket?.user_id === userId ? this.agregarResultadoAnalisis(ticket) : null;
+  }
+
+  /** Cerrar o reabrir depende del estado, aunque no se pueda leer la IA. */
+  async obtenerTicketConEstado(ticketId: string, userId: string): Promise<Ticket | null> {
+    const ticket = await this.obtenerTicketBase(ticketId);
+    if (ticket?.user_id !== userId) return null;
+    return componerTicket(ticket, null, await this.leerCambiosDelTicket(ticket));
   }
 
   private async leerRegistros<T>(claves: string[]): Promise<Map<string, T | null>> {
@@ -361,25 +392,22 @@ export class Almacen {
     const reservas = await this.leerRegistros<ResultadoAnalisis>(
       sinResultado.map(ticket => `analisis-reserva:${ticket.ticket_id}`),
     );
-    const intenciones = await this.leerIntencionesEstadoInicial(userId, tickets);
+    const cambios = await this.leerCambiosDeEstado(userId, tickets);
 
     return Promise.all(tickets.map(async (ticket) => {
       const resultado = ticket.analisis_estado === 'pendiente' ?
         resultados.get(`analisis:${ticket.ticket_id}`) ??
           reservas.get(`analisis-reserva:${ticket.ticket_id}`) ??
           await this.guardarReservaVencida(ticket) : null;
-      const intencion = intenciones.get(ticket.ticket_id) ?? null;
-      return componerTicket(ticket, resultado, intencion);
+      return componerTicket(ticket, resultado, cambios.get(ticket.ticket_id) ?? []);
     }));
   }
 
   /**
    * Lo usa el webhook: aplica a un ticket lo que ha pasado en su issue.
    *
-   * Estado y respuesta llegan juntos porque un mismo evento suele traer las
-   * dos cosas (comentar mueve la incidencia a «en revision»), y separarlo en
-   * dos escrituras de KV abriria una ventana en la que el usuario ve la
-   * respuesta sin el estado nuevo, o al reves.
+   * Una entrega que solo cambia el estado va al historial de cambios.
+   * Un comentario real puede actualizar el estado junto con su respuesta.
    *
    * Devuelve null si el issue no tiene ticket asociado: pasa con los issues
    * creados a mano en el repo, y no es un error.
@@ -389,17 +417,23 @@ export class Almacen {
     cambios: {
       estado?: EstadoTicket;
       fechaEstado?: number;
-      reafirmaEstado?: boolean;
+      entrega: string;
+      analizadaExplicita?: boolean;
       respuesta?: RespuestaTicket;
-      etiquetaManual?: EntregaEstadoInicial;
     },
   ): Promise<Ticket | null> {
     const ticketId = await this.kv.get(`issue:${numeroIssue}`, 'text');
     if (!ticketId) return null;
     const ticket = await this.obtenerTicketBase(ticketId);
     if (!ticket) return null;
-    if (cambios.etiquetaManual) {
-      await this.guardarIntencionEstadoInicial(ticket, cambios.etiquetaManual);
+    if (!cambios.respuesta) {
+      // La primera respuesta ya determina analizada. El eco de GitHub no
+      // puede sustituir una etiqueta humana posterior a ese análisis.
+      const ecoDelAnalisis = cambios.estado === 'analizada' && !cambios.analizadaExplicita &&
+        ticket.analisis_estado !== undefined;
+      if (cambios.estado && !ecoDelAnalisis) {
+        await this.guardarCambioDeEstado(ticket, { estado: cambios.estado, fecha: cambios.fechaEstado ?? 0 }, cambios.entrega);
+      }
       return this.agregarResultadoAnalisis(ticket).catch(() => ticket);
     }
 
@@ -408,26 +442,15 @@ export class Almacen {
       (ticket.analisis_estado === 'pendiente' || ticket.analisis_estado === 'fallido' ||
         RANGO_ESTADO[ticket.estado] > RANGO_ESTADO.analizada);
     const fechaEstado = cambios.fechaEstado ?? Date.now();
-    const reafirmaEstado = cambios.reafirmaEstado &&
-      fechaEstado > (ticket.estado_desde ?? Date.parse(ticket.updated_at));
-    const estado = !ignorarEstadoAnalizada && (cambios.estado !== ticket.estado || reafirmaEstado)
-      ? cambios.estado
-      : undefined;
+    const desde = fechaEstadoEnFicha(ticket);
+    const estado = cambios.estado;
+    const modificaEstado = estado && !ignorarEstadoAnalizada &&
+      (desde === undefined || fechaEstado > desde ||
+        (fechaEstado === desde && RANGO_ESTADO[estado] >= RANGO_ESTADO[ticket.estado]));
 
-    // Un evento que no aporta nada no debe escribir. KV no tiene escrituras
-    // condicionales y sus lecturas van con retraso, asi que este metodo lee,
-    // modifica y guarda sobre una foto que puede ser vieja: si guarda igual,
-    // machaca lo que se haya escrito entre medias. Pasa de verdad. Al
-    // responder en una incidencia resuelta, la app escribe el mensaje y luego
-    // GitHub avisa de la reapertura y de la etiqueta; ese webhook llegaba con
-    // el ticket de antes y devolvia el hilo sin el mensaje recien enviado.
-    // Cuando el estado que trae el evento ya esta puesto y no hay respuesta
-    // nueva, no hay nada que guardar.
-    if (!cambios.respuesta && !estado) return this.agregarResultadoAnalisis(ticket).catch(() => ticket);
-
-    if (estado) {
+    if (estado && modificaEstado) {
       ticket.estado = estado;
-      ticket.estado_desde = Math.max(ticket.estado_desde ?? 0, fechaEstado);
+      ticket.estado_desde = fechaEstado;
       // La fecha de cierre se fija la primera vez y no se toca despues: si el
       // mantenedor reabre y vuelve a cerrar, interesa cuando quedo resuelta.
       if (estado === 'resuelta' && !ticket.cerrada_at) {
@@ -441,13 +464,7 @@ export class Almacen {
       }
     }
 
-    if (cambios.respuesta) {
-      const respuestas = ticket.respuestas ?? [];
-      // Tope defensivo: KV admite 25 MB por valor, pero un hilo eterno no
-      // aporta nada al usuario y engorda cada lectura del listado.
-      respuestas.push(cambios.respuesta);
-      ticket.respuestas = respuestas.slice(-50);
-    }
+    ticket.respuestas = [...(ticket.respuestas ?? []), cambios.respuesta].slice(-50);
 
     ticket.updated_at = new Date().toISOString();
     await this.kv.put(`ticket:${ticketId}`, JSON.stringify(ticket));
