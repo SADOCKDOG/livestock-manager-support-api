@@ -399,13 +399,13 @@ real solo es posible en el MSIX firmado; para probar el resto en local,
 | `curso` | Un mantenedor | Confirmada como fallo, se trabaja en ella |
 | `resuelta` | Un mantenedor | El equipo la da por resuelta — **propuesta, no cierre** |
 
-Los eventos de GitHub pueden llegar fuera de orden. Una etiqueta
-`estado:analizada` conserva los estados `revision`, `curso` y `resuelta` ya
-registrados. Si el equipo había devuelto el ticket a `enviada` y vuelve a
-etiquetarlo como `analizada`, el historial refleja esa decisión cuando se
-hace visible el análisis completado. El Worker registra las etiquetas humanas
-`enviada` y `analizada` en claves de entrega separadas de la ficha. Al consultar
-el ticket aplica la intención más reciente sin reescribir la conversación.
+Los eventos de GitHub pueden llegar fuera de orden. Una etiqueta humana
+`estado:enviada` puede volver desde `revision` o `curso` si es posterior a ese
+estado. Una etiqueta `estado:analizada` conserva los estados avanzados y
+`resuelta` conserva su prioridad. Si el equipo había devuelto a `enviada` un
+ticket con análisis útil, una etiqueta `analizada` recupera ese estado cuando
+el resultado está visible. El Worker guarda esas etiquetas en claves de entrega
+separadas, así la aplicación puede reflejarlas sin reescribir la conversación.
 
 ### El agente
 

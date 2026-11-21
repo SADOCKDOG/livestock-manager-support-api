@@ -1013,7 +1013,7 @@ test('el reintento recupera el issue si se guardó la confirmación y no la fich
   logs.verificarPrivacidad();
 });
 
-function datosEtiquetaHumana(estado: string, updated_at: string) {
+function datosEtiquetaHumana(estado: string, updated_at?: string) {
   return {
     action: 'labeled',
     issue: { number: 123, state: 'open', updated_at, labels: [{ name: `estado:${estado}` }] },
@@ -1118,4 +1118,87 @@ test('una entrega antigua o repetida no tapa la etiqueta humana más reciente', 
     new Map([[id, 'analizada'], [otroId, 'enviada']]));
   assert.equal(listar.mock.calls.filter(({ arguments: [opciones] }) =>
     opciones?.prefix?.startsWith('estado-inicial:')).length, 1);
+});
+
+test('una enviada humana posterior vuelve desde revisión o curso y respeta las decisiones más recientes', async (t) => {
+  const { crearBorrador, solicitar, detalle, enviarEventoGitHub, kv, pendientes } = await escenario(t);
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  const ficha = `ticket:${id}`;
+  const desde = Date.parse('2026-11-21T10:00:00Z');
+  const fechaEvento = (desplazamiento: number) => new Date(desde + desplazamiento * 1_000).toISOString();
+  async function etiquetar(estado: string, desplazamiento: number, etiquetaPrevia?: string) {
+    const datos = datosEtiquetaHumana(estado, fechaEvento(desplazamiento));
+    if (etiquetaPrevia) datos.issue.labels.unshift({ name: `estado:${etiquetaPrevia}` });
+    assert.equal((await enviarEventoGitHub('issues', datos)).status, 200);
+  }
+
+  const mensaje = 'El equipo ha comprobado el caso.';
+  const revision = await enviarEventoGitHub('issue_comment', {
+    action: 'created',
+    issue: { number: 123, state: 'open', updated_at: fechaEvento(1), labels: [{ name: 'estado:enviada' }] },
+    comment: { user: { type: 'User' }, body: mensaje },
+  });
+  assert.equal(revision.status, 200);
+  const fichaConRevision = await kv.get(ficha, 'json');
+  await etiquetar('enviada', 0);
+  assert.equal((await detalle(id)).estado, 'revision');
+  await etiquetar('enviada', 2);
+  assert.equal((await detalle(id)).estado, 'enviada');
+  assert.deepEqual(await kv.get(ficha, 'json'), fichaConRevision);
+
+  await etiquetar('revision', 3, 'enviada');
+  assert.equal((await detalle(id)).estado, 'revision');
+  await etiquetar('curso', 4, 'revision');
+  await etiquetar('enviada', 4);
+  assert.equal((await detalle(id)).estado, 'curso');
+  await etiquetar('enviada', 5);
+  assert.equal((await detalle(id)).estado, 'enviada');
+  const listado = await (await solicitar('/tickets')).json();
+  assert.equal(listado.tickets[0].estado, 'enviada');
+  assert.ok((await detalle(id)).respuestas?.some(respuesta => respuesta.autor === 'equipo' && respuesta.texto === mensaje));
+
+  await etiquetar('resuelta', 6);
+  const cerrada = (await detalle(id)).cerrada_at;
+  await etiquetar('enviada', 7);
+  const resuelta = await detalle(id);
+  assert.equal(resuelta.estado, 'resuelta');
+  assert.ok(cerrada);
+  assert.equal(resuelta.cerrada_at, cerrada);
+});
+
+test('un empate de hora conserva el análisis útil aunque el ID menor sea de enviada', async (t) => {
+  const { crearBorrador, solicitar, detalle, enviarEventoGitHub, pendientes } = await escenario(t);
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  const mismaHora = '2026-11-21T10:00:00Z';
+  assert.equal((await enviarEventoGitHub('issues', datosEtiquetaHumana('enviada', mismaHora),
+    'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa')).status, 200);
+  assert.equal((await enviarEventoGitHub('issues', datosEtiquetaHumana('analizada', mismaHora),
+    'bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb')).status, 200);
+  assert.equal((await detalle(id)).estado, 'analizada');
+  const { tickets } = await (await solicitar('/tickets')).json();
+  assert.equal(tickets[0].estado, 'analizada');
+});
+
+test('un reenvío sin fecha conserva su clave y no desplaza una decisión fechada', async (t) => {
+  const { crearBorrador, solicitar, detalle, enviarEventoGitHub, valores, pendientes } = await escenario(t);
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  let reloj = Date.now();
+  t.mock.method(Date, 'now', () => reloj);
+  const enviada = datosEtiquetaHumana('enviada');
+  const entrega = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa';
+  assert.equal((await enviarEventoGitHub('issues', enviada, entrega)).status, 200);
+  assert.equal((await detalle(id)).estado, 'enviada');
+  assert.equal((await enviarEventoGitHub('issues', datosEtiquetaHumana('analizada',
+    new Date(reloj + 1_000).toISOString()))).status, 200);
+  assert.equal((await detalle(id)).estado, 'analizada');
+  reloj += 2_000;
+  assert.equal((await enviarEventoGitHub('issues', enviada, entrega)).status, 200);
+  assert.equal((await detalle(id)).estado, 'analizada');
+  assert.equal([...valores.keys()].filter(clave => clave.startsWith('estado-inicial:')).length, 2);
 });

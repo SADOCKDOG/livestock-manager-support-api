@@ -195,18 +195,24 @@ rutas.post('/github', async (c) => {
   const estadoDeEtiqueta = etiquetadoManual && etiqueta ? ETIQUETA_A_ESTADO[etiqueta] : undefined;
   const entrega = c.req.header('X-GitHub-Delivery') ?? '';
   const fecha = Date.parse(payload.issue?.updated_at ?? '');
+  const fechaEstado = Number.isFinite(fecha) ? fecha : undefined;
   const etiquetaManual = estadoDeEtiqueta === 'enviada' || estadoDeEtiqueta === 'analizada' ? {
     estado: estadoDeEtiqueta,
-    fecha: Number.isFinite(fecha) ? fecha : Date.now(),
+    // Una entrega sin fecha ocupa siempre la misma clave y no gana a una fechada.
+    fecha: fechaEstado ?? 0,
     entrega: /^[0-9a-f-]{36}$/i.test(entrega) ? entrega.toLowerCase() : '',
   } as const : undefined;
-  const estado = etiquetaManual?.estado ?? estadoDesdePayload(payload, evento);
+  const estado = estadoDeEtiqueta ?? estadoDesdePayload(payload, evento);
   const respuesta = respuestaDesdePayload(payload, evento);
+  const reafirmaEstado = (estado === 'revision' || estado === 'curso') &&
+    (estadoDeEtiqueta === estado || respuesta?.autor === 'equipo');
   if (!estado && !respuesta) return c.json({ ok: true, ignorado: 'sin cambios' });
 
   const almacen = new Almacen(c.env.TICKETS_KV);
   const ticket = await almacen.aplicarEventoDeIssue(numero, {
     estado: estado ?? undefined,
+    fechaEstado,
+    reafirmaEstado,
     respuesta: respuesta ?? undefined,
     etiquetaManual,
   }).catch(() => undefined);

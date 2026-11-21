@@ -46,7 +46,7 @@ interface ResultadoAnalisis {
   respuesta: RespuestaTicket;
 }
 
-type TicketBase = Ticket & { enviada_manual?: true; analisis_desde?: string };
+type TicketBase = Ticket & { enviada_manual?: true; analisis_desde?: string; estado_desde?: number };
 type EstadoInicial = 'enviada' | 'analizada';
 type IntencionEstadoInicial = { estado: EstadoInicial; fecha: number };
 type EntregaEstadoInicial = IntencionEstadoInicial & { entrega: string };
@@ -79,7 +79,11 @@ function estadoConIntencion(
   analisis: EstadoAnalisis | undefined,
   intencion: IntencionEstadoInicial | null,
 ): EstadoTicket {
-  if (RANGO_ESTADO[ticket.estado] > RANGO_ESTADO.analizada) return ticket.estado;
+  if (ticket.estado === 'resuelta') return ticket.estado;
+  if (ticket.estado === 'revision' || ticket.estado === 'curso') {
+    const desde = ticket.estado_desde ?? Date.parse(ticket.updated_at);
+    return intencion?.estado === 'enviada' && intencion.fecha > desde ? 'enviada' : ticket.estado;
+  }
   if (intencion?.estado === 'enviada' || (!intencion && ticket.enviada_manual)) return 'enviada';
   if (analisis === 'completado' || (intencion?.estado === 'analizada' && analisis === undefined)) return 'analizada';
   return ticket.estado;
@@ -256,22 +260,32 @@ export class Almacen {
     userId: string, tickets: TicketBase[],
   ): Promise<Map<string, IntencionEstadoInicial>> {
     const prefijoUsuario = prefijoEstadoInicial(userId);
-    const pendientes = new Map(tickets.filter(ticket => RANGO_ESTADO[ticket.estado] <= RANGO_ESTADO.analizada)
+    const pendientes = new Map(tickets.filter(ticket => ticket.estado !== 'resuelta')
       .map(ticket => [encodeURIComponent(ticket.ticket_id), ticket.ticket_id]));
     const intenciones = new Map<string, IntencionEstadoInicial>();
     const unico = pendientes.size === 1 ? pendientes.keys().next().value : undefined;
     const prefix = unico === undefined ? prefijoUsuario : `${prefijoUsuario}${unico}:`;
     let cursor: string | undefined;
+    let grupoAnterior: string | undefined;
     while (pendientes.size) {
-      const pagina = await this.kv.list({ prefix, limit: unico === undefined ? 1_000 : 1, cursor });
+      const pagina = await this.kv.list({ prefix, limit: 1_000, cursor });
       for (const { name } of pagina.keys) {
         const [id, orden, , estado] = name.slice(prefijoUsuario.length).split(':');
         if (!id || (estado !== 'enviada' && estado !== 'analizada')) continue;
+        // Las claves agrupan cada ticket y ordenan por fecha descendente.
+        if (grupoAnterior !== id && grupoAnterior) pendientes.delete(grupoAnterior);
+        grupoAnterior = id;
         const ticketId = pendientes.get(id);
         const fecha = Number.MAX_SAFE_INTEGER - Number(orden);
         if (ticketId === undefined || !Number.isFinite(fecha)) continue;
-        intenciones.set(ticketId, { estado, fecha });
-        pendientes.delete(id);
+
+        const anterior = intenciones.get(ticketId);
+        if (anterior && fecha < anterior.fecha) {
+          pendientes.delete(id);
+          continue;
+        }
+        // Una fecha idéntica no establece qué evento precedió al otro.
+        if (!anterior || estado === 'analizada') intenciones.set(ticketId, { estado, fecha });
       }
       if (pagina.list_complete) break;
       cursor = pagina.cursor;
@@ -372,7 +386,13 @@ export class Almacen {
    */
   async aplicarEventoDeIssue(
     numeroIssue: number,
-    cambios: { estado?: EstadoTicket; respuesta?: RespuestaTicket; etiquetaManual?: EntregaEstadoInicial },
+    cambios: {
+      estado?: EstadoTicket;
+      fechaEstado?: number;
+      reafirmaEstado?: boolean;
+      respuesta?: RespuestaTicket;
+      etiquetaManual?: EntregaEstadoInicial;
+    },
   ): Promise<Ticket | null> {
     const ticketId = await this.kv.get(`issue:${numeroIssue}`, 'text');
     if (!ticketId) return null;
@@ -387,6 +407,12 @@ export class Almacen {
       cambios.estado === 'analizada' &&
       (ticket.analisis_estado === 'pendiente' || ticket.analisis_estado === 'fallido' ||
         RANGO_ESTADO[ticket.estado] > RANGO_ESTADO.analizada);
+    const fechaEstado = cambios.fechaEstado ?? Date.now();
+    const reafirmaEstado = cambios.reafirmaEstado &&
+      fechaEstado > (ticket.estado_desde ?? Date.parse(ticket.updated_at));
+    const estado = !ignorarEstadoAnalizada && (cambios.estado !== ticket.estado || reafirmaEstado)
+      ? cambios.estado
+      : undefined;
 
     // Un evento que no aporta nada no debe escribir. KV no tiene escrituras
     // condicionales y sus lecturas van con retraso, asi que este metodo lee,
@@ -397,21 +423,19 @@ export class Almacen {
     // el ticket de antes y devolvia el hilo sin el mensaje recien enviado.
     // Cuando el estado que trae el evento ya esta puesto y no hay respuesta
     // nueva, no hay nada que guardar.
-    const sinCambios =
-      !cambios.respuesta &&
-      (!cambios.estado || ignorarEstadoAnalizada || cambios.estado === ticket.estado);
-    if (sinCambios) return this.agregarResultadoAnalisis(ticket).catch(() => ticket);
+    if (!cambios.respuesta && !estado) return this.agregarResultadoAnalisis(ticket).catch(() => ticket);
 
-    if (cambios.estado && !ignorarEstadoAnalizada) {
-      ticket.estado = cambios.estado;
+    if (estado) {
+      ticket.estado = estado;
+      ticket.estado_desde = Math.max(ticket.estado_desde ?? 0, fechaEstado);
       // La fecha de cierre se fija la primera vez y no se toca despues: si el
       // mantenedor reabre y vuelve a cerrar, interesa cuando quedo resuelta.
-      if (cambios.estado === 'resuelta' && !ticket.cerrada_at) {
+      if (estado === 'resuelta' && !ticket.cerrada_at) {
         ticket.cerrada_at = new Date().toISOString();
       }
       // Si el equipo la saca de `resuelta`, la confirmacion del usuario deja
       // de tener sentido: se referia a una solucion que ya no esta vigente.
-      if (cambios.estado !== 'resuelta') {
+      if (estado !== 'resuelta') {
         ticket.cerrada_at = null;
         ticket.confirmada_at = null;
       }
@@ -455,6 +479,7 @@ export class Almacen {
     // ve su mensaje con el estado viejo, o el estado nuevo sin el mensaje.
     if (cambios.estado) {
       ticket.estado = cambios.estado;
+      ticket.estado_desde = Date.now();
       if (cambios.estado !== 'resuelta') {
         ticket.cerrada_at = null;
         ticket.confirmada_at = null;

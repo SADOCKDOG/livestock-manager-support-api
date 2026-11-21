@@ -88,14 +88,20 @@ El Worker escribe el resultado y la primera respuesta juntos en
 Así, los webhooks pueden modificar la ficha sin sobrescribir la primera
 respuesta. Una respuesta útil muestra `completado` y `analizada` si el ticket
 sigue en su estado inicial. Las etiquetas humanas `enviada` y `analizada` se
-escriben como entregas separadas, sin tocar la ficha. La consulta aplica
-la entrega más reciente y respeta los estados `revision`, `curso` y
-`resuelta` de la ficha. La intención `analizada` queda registrada aunque
-todavía falte leer el resultado completado.
+escriben como entregas separadas, sin tocar la ficha. Una intención
+`enviada` puede volver desde `revision` o `curso` si su fecha es estrictamente
+posterior a `estado_desde`. Ese campo interno recoge en milisegundos el
+momento del último estado de la ficha. La consulta usa `updated_at` como
+referencia conservadora en fichas anteriores que carecen del campo.
+La intención `analizada` queda registrada aunque todavía falte leer el
+resultado completado, y `resuelta` conserva su prioridad.
 
-Para ordenar las entregas se usa `issue.updated_at` del evento, o la fecha de
-recepción si falta. El identificador de entrega permite reutilizar la clave
-al reenviar el mismo evento fechado y desempata marcas de tiempo idénticas.
+Para ordenar las intenciones se usa `issue.updated_at`. Una entrega sin
+fecha usa una clave estable y queda por detrás de las fechadas. El
+identificador de entrega evita duplicar claves al reenviar un evento.
+Si las marcas de tiempo coinciden, permanece el estado avanzado o se
+prefiere `analizada` entre las intenciones que compiten por un estado
+inicial. Esa regla no presupone un orden de origen dentro del empate.
 El listado agrupa las lecturas por prefijo de usuario. Si no hay entregas
 visibles, conserva el indicador `enviada_manual` de fichas antiguas.
 
