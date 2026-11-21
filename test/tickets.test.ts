@@ -1444,3 +1444,54 @@ test('confirmar un cierre histórico desde una réplica obsoleta conserva el men
   assert.ok(confirmada.confirmada_at);
   assert.ok(confirmada.respuestas?.some(r => r.autor === 'equipo' && r.texto === mensaje));
 });
+
+test('la confirmación provisional se conserva al llegar la fecha de cierre y no pasa a un cierre tras reabrir', async (t) => {
+  const { crearBorrador, solicitar, detalle, enviarEventoGitHub, github, kv, pendientes } = await escenario(t);
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  const mensaje = 'Información aportada antes del cierre.';
+  assert.equal((await solicitar(`/tickets/${id}/responder`, { texto: mensaje })).status, 200);
+  await Promise.all(pendientes);
+  const ficha = await kv.get(`ticket:${id}`, 'json');
+
+  assert.equal((await enviarEventoGitHub('issues', datosEtiquetaHumana('resuelta'))).status, 200);
+  assert.equal((await detalle(id)).estado, 'resuelta');
+  assert.equal((await detalle(id)).cerrada_at, null);
+  const confirmar = () => solicitar(`/tickets/${id}/confirmar`, {});
+  const primera = await confirmar();
+  assert.equal(primera.status, 200);
+  const confirmacion = (await primera.json()).confirmada_at;
+  assert.ok(confirmacion);
+  const confirmadaDesde = Date.parse(confirmacion);
+  const fecha = (segundos: number) => new Date(confirmadaDesde + segundos * 1_000).toISOString();
+  const entregarCierre = (cerrada: string) => enviarEventoGitHub('issues', {
+    action: 'closed',
+    issue: { number: 123, state: 'closed', closed_at: cerrada, updated_at: cerrada, labels: [] },
+  });
+
+  assert.equal((await entregarCierre(fecha(1))).status, 200);
+  const conFecha = await detalle(id);
+  assert.equal(conFecha.estado, 'resuelta');
+  assert.equal(conFecha.cerrada_at, fecha(1));
+  assert.equal(conFecha.confirmada_at, confirmacion);
+  assert.ok(conFecha.respuestas?.some(r => r.autor === 'usuario' && r.texto === mensaje));
+  assert.deepEqual(await kv.get(`ticket:${id}`, 'json'), ficha);
+  const publicaciones = github.mock.callCount();
+  const repetida = await confirmar();
+  assert.equal(repetida.status, 200);
+  assert.equal((await repetida.json()).confirmada_at, confirmacion);
+  assert.equal(github.mock.callCount(), publicaciones);
+
+  assert.equal((await enviarEventoGitHub('issues', {
+    action: 'reopened',
+    issue: { number: 123, state: 'open', updated_at: fecha(2), labels: [] },
+  })).status, 200);
+  assert.equal((await detalle(id)).estado, 'curso');
+  assert.equal((await entregarCierre(fecha(3))).status, 200);
+  const otroCierre = await detalle(id);
+  assert.equal(otroCierre.estado, 'resuelta');
+  assert.equal(otroCierre.cerrada_at, fecha(3));
+  assert.equal(otroCierre.confirmada_at, null);
+  assert.deepEqual(await kv.get(`ticket:${id}`, 'json'), ficha);
+});

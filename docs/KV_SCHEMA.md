@@ -112,10 +112,13 @@ anterior y el indicador `enviada_manual` de fichas antiguas.
 
 La confirmación de resolución se guarda por ticket y fecha de cierre en
 milisegundos. Las fichas cerradas sin fecha usan el sufijo `sin-fecha`. Leer el
-ticket combina esa confirmación con la ficha y el cierre proyectado. Un
-reintento devuelve la fecha ya guardada. Una reapertura y un cierre nuevo
-fechado tienen una confirmación propia. Los valores `confirmada_at`
-embebidos en fichas antiguas siguen siendo válidos para el cierre correspondiente.
+ticket combina esa confirmación con la ficha y el cierre proyectado. Si
+GitHub aporta la fecha más tarde, la API conserva la confirmación provisional
+si es posterior al último estado abierto registrado. Una confirmación del
+cierre fechado tiene prioridad. Un reintento devuelve la fecha ya guardada.
+Una reapertura registrada después de la confirmación separa el siguiente
+cierre. Los valores `confirmada_at` embebidos en fichas antiguas siguen siendo
+válidos para el cierre correspondiente.
 
 El resultado `fallido` conserva el estado del ticket y aporta un acuse. Si
 las tres escrituras del resultado fallan, el Worker intenta dejar ese acuse en

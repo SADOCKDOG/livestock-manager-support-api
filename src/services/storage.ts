@@ -114,13 +114,41 @@ function proyectarEstado(
   };
 }
 
-function claveConfirmacionResolucion(ticket: Ticket): string {
-  const cierre = Date.parse(ticket.cerrada_at ?? '');
-  return `resolucion-confirmada:${ticket.ticket_id}:${Number.isFinite(cierre) ? cierre : 'sin-fecha'}`;
+function claveConfirmacionResolucion(ticketId: string, cerradaAt?: string | null): string {
+  const cierre = Date.parse(cerradaAt ?? '');
+  return `resolucion-confirmada:${ticketId}:${Number.isFinite(cierre) ? cierre : 'sin-fecha'}`;
 }
 
-function aplicarConfirmacionResolucion(ticket: Ticket, fecha: string | null): Ticket {
-  if (!fecha || ticket.confirmada_at || ticket.estado !== 'resuelta') return ticket;
+function clavesConfirmacionResolucion(ticket: Ticket): string[] {
+  if (ticket.estado !== 'resuelta' || ticket.confirmada_at) return [];
+  return [...new Set([
+    claveConfirmacionResolucion(ticket.ticket_id, ticket.cerrada_at),
+    claveConfirmacionResolucion(ticket.ticket_id),
+  ])];
+}
+
+function fechaUltimaApertura(ticket: TicketBase, cambios: CambioDeEstado[]): number {
+  const abiertaEnFicha = ticket.estado === 'revision' || ticket.estado === 'curso';
+  return cambios.reduce(
+    (fecha, cambio) => cambio.estado === 'revision' || cambio.estado === 'curso'
+      ? Math.max(fecha, cambio.fecha)
+      : fecha,
+    abiertaEnFicha ? fechaEstadoEnFicha(ticket) ?? 0 : 0,
+  );
+}
+
+function aplicarConfirmacionResolucion(
+  ticket: Ticket, confirmaciones: Map<string, string | null>, ultimaApertura: number,
+): Ticket {
+  if (ticket.confirmada_at || ticket.estado !== 'resuelta') return ticket;
+  const confirmacionExacta = ticket.cerrada_at
+    ? confirmaciones.get(claveConfirmacionResolucion(ticket.ticket_id, ticket.cerrada_at))
+    : null;
+  // La confirmación sin fecha sigue perteneciendo al cierre cuando GitHub
+  // aporta la fecha más tarde, siempre que no haya una reapertura intermedia.
+  const provisional = confirmaciones.get(claveConfirmacionResolucion(ticket.ticket_id));
+  const fecha = confirmacionExacta ?? (provisional && Date.parse(provisional) > ultimaApertura ? provisional : null);
+  if (!fecha) return ticket;
   return {
     ...ticket,
     confirmada_at: fecha,
@@ -343,18 +371,17 @@ export class Almacen {
       this.leerResultadoAnalisis(ticket),
       this.leerCambiosDelTicket(ticket),
     ]);
-    return this.agregarConfirmacionResolucion(componerTicket(ticket, resultado, cambios));
+    return this.agregarConfirmacionResolucion(componerTicket(ticket, resultado, cambios), fechaUltimaApertura(ticket, cambios));
   }
 
-  private async agregarConfirmacionResolucion(ticket: Ticket): Promise<Ticket> {
-    if (ticket.estado !== 'resuelta' || ticket.confirmada_at) return ticket;
-    const fecha = await this.kv.get<string>(claveConfirmacionResolucion(ticket), 'json');
-    return aplicarConfirmacionResolucion(ticket, fecha);
+  private async agregarConfirmacionResolucion(ticket: Ticket, ultimaApertura: number): Promise<Ticket> {
+    const confirmaciones = await this.leerRegistros<string>(clavesConfirmacionResolucion(ticket));
+    return aplicarConfirmacionResolucion(ticket, confirmaciones, ultimaApertura);
   }
 
   async confirmarResolucion(ticket: Ticket): Promise<string> {
-    const clave = claveConfirmacionResolucion(ticket);
-    const existente = await this.kv.get<string>(clave, 'json');
+    const clave = claveConfirmacionResolucion(ticket.ticket_id, ticket.cerrada_at);
+    const existente = ticket.cerrada_at ? await this.kv.get<string>(clave, 'json') : null;
     if (existente) return existente;
     const fecha = new Date().toISOString();
     await reintentarEscritura(() => this.kv.put(clave, JSON.stringify(fecha)));
@@ -377,7 +404,8 @@ export class Almacen {
   async obtenerTicketConEstado(ticketId: string, userId: string): Promise<Ticket | null> {
     const ticket = await this.obtenerTicketBase(ticketId);
     if (ticket?.user_id !== userId) return null;
-    return this.agregarConfirmacionResolucion(componerTicket(ticket, null, await this.leerCambiosDelTicket(ticket)));
+    const cambios = await this.leerCambiosDelTicket(ticket);
+    return this.agregarConfirmacionResolucion(componerTicket(ticket, null, cambios), fechaUltimaApertura(ticket, cambios));
   }
 
   private async leerRegistros<T>(claves: string[]): Promise<Map<string, T | null>> {
@@ -430,13 +458,16 @@ export class Almacen {
         resultados.get(`analisis:${ticket.ticket_id}`) ??
           reservas.get(`analisis-reserva:${ticket.ticket_id}`) ??
           await this.guardarReservaVencida(ticket) : null;
-      return componerTicket(ticket, resultado, cambios.get(ticket.ticket_id) ?? []);
+      const cambiosDelTicket = cambios.get(ticket.ticket_id) ?? [];
+      return {
+        ticket: componerTicket(ticket, resultado, cambiosDelTicket),
+        ultimaApertura: fechaUltimaApertura(ticket, cambiosDelTicket),
+      };
     }));
-    const clavesConfirmacion = proyectados.filter(ticket => ticket.estado === 'resuelta' && !ticket.confirmada_at)
-      .map(claveConfirmacionResolucion);
+    const clavesConfirmacion = proyectados.flatMap(({ ticket }) => clavesConfirmacionResolucion(ticket));
     const confirmaciones = await this.leerRegistros<string>(clavesConfirmacion);
-    return proyectados.map(ticket =>
-      aplicarConfirmacionResolucion(ticket, confirmaciones.get(claveConfirmacionResolucion(ticket)) ?? null));
+    return proyectados.map(({ ticket, ultimaApertura }) =>
+      aplicarConfirmacionResolucion(ticket, confirmaciones, ultimaApertura));
   }
 
   /**
