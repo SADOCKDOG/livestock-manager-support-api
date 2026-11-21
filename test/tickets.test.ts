@@ -208,7 +208,7 @@ async function escenario(t: TestContext, opciones: {
     });
   }
 
-  async function enviarEventoGitHub(evento: string, datos: Record<string, unknown>) {
+  async function enviarEventoGitHub(evento: string, datos: Record<string, unknown>, entrega?: string) {
     const crudo = JSON.stringify(datos);
     const clave = await crypto.subtle.importKey(
       'raw', new TextEncoder().encode(secreto), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
@@ -220,6 +220,7 @@ async function escenario(t: TestContext, opciones: {
       headers: {
         'X-GitHub-Event': evento,
         'X-Hub-Signature-256': 'sha256=' + Buffer.from(firma).toString('hex'),
+        ...(entrega && { 'X-GitHub-Delivery': entrega }),
       },
     }, env);
   }
@@ -1004,6 +1005,117 @@ test('el reintento recupera el issue si se guardó la confirmación y no la fich
   assert.equal((await reintento.json()).titulo, titulo);
   await Promise.all(pendientes);
   assert.equal((await detalle(id)).analisis_estado, 'completado');
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  assert.equal(pendientes.length, 1);
+  const dia = new Date().toISOString().slice(0, 10);
+  assert.equal(await kv.get(`ratelimit:${userId}:${dia}`), '1');
   assert.equal(github.mock.calls.filter(({ arguments: [url] }) => String(url).endsWith('/issues')).length, 1);
   logs.verificarPrivacidad();
+});
+
+function datosEtiquetaHumana(estado: string, updated_at: string) {
+  return {
+    action: 'labeled',
+    issue: { number: 123, state: 'open', updated_at, labels: [{ name: `estado:${estado}` }] },
+    label: { name: `estado:${estado}` },
+    sender: { type: 'User' },
+  };
+}
+
+test('una etiqueta analizada con ficha obsoleta no borra la respuesta del equipo ni la revisión', async (t) => {
+  const { crearBorrador, solicitar, detalle, enviarEventoGitHub, enviarWebhook, kv, pendientes } = await escenario(t);
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  const ficha = `ticket:${id}`;
+  assert.equal((await enviarEventoGitHub('issues', datosEtiquetaHumana('enviada', '2026-11-21T10:00:00Z'))).status, 200);
+  const fotoAnterior = await kv.get(ficha, 'json');
+
+  const mensaje = 'El equipo está revisando el registro con los datos aportados.';
+  assert.equal((await enviarWebhook(mensaje, 'User')).status, 200);
+  const fichaConRespuesta = await kv.get(ficha, 'json');
+  assert.equal(fichaConRespuesta.estado, 'revision');
+  const leer = kv.get;
+  let replicaObsoleta = true;
+  t.mock.method(kv, 'get', async (clave: string | string[], tipo?: string) => {
+    if (replicaObsoleta) {
+      if (clave === ficha) return structuredClone(fotoAnterior);
+      if (clave === `analisis:${id}`) return null;
+    }
+    return leer(clave, tipo);
+  });
+  assert.equal((await enviarEventoGitHub('issues', datosEtiquetaHumana('analizada', '2026-11-21T10:00:01Z'))).status, 200);
+  replicaObsoleta = false;
+
+  const ticket = await detalle(id);
+  assert.equal(ticket.estado, 'revision');
+  assert.deepEqual(await kv.get(ficha, 'json'), fichaConRespuesta);
+  assert.equal(ticket.analisis_estado, 'completado');
+  assert.equal(ticket.respuestas?.length, 2);
+  assert.ok(ticket.respuestas?.some(respuesta => respuesta.autor === 'equipo' && respuesta.texto === mensaje));
+});
+
+test('una etiqueta analizada persiste aunque la réplica aún no lea la enviada manual', async (t) => {
+  const { crearBorrador, solicitar, detalle, enviarEventoGitHub, kv, pendientes } = await escenario(t);
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  const ficha = `ticket:${id}`;
+  const fotoAnterior = await kv.get(ficha, 'json');
+  assert.equal((await enviarEventoGitHub('issues', datosEtiquetaHumana('enviada', '2026-11-21T10:00:00Z'))).status, 200);
+  assert.equal((await detalle(id)).estado, 'enviada');
+  assert.equal((await solicitar(`/tickets/${id}/responder`, { texto: 'Más datos de la incidencia.' })).status, 200);
+
+  const leer = kv.get;
+  let replicaObsoleta = true;
+  t.mock.method(kv, 'get', async (clave: string | string[], tipo?: string) => {
+    if (replicaObsoleta) {
+      if (clave === ficha) return structuredClone(fotoAnterior);
+      if (clave === `analisis:${id}`) return null;
+    }
+    return leer(clave, tipo);
+  });
+  assert.equal((await enviarEventoGitHub('issues', datosEtiquetaHumana('analizada', '2026-11-21T10:00:01Z'))).status, 200);
+  replicaObsoleta = false;
+
+  const ticket = await detalle(id);
+  assert.equal(ticket.estado, 'analizada');
+  assert.equal(ticket.analisis_estado, 'completado');
+  assert.equal(ticket.respuestas?.length, 2);
+  assert.ok(ticket.respuestas?.some(respuesta => respuesta.autor === 'usuario'));
+  const listado = await (await solicitar('/tickets')).json();
+  assert.equal(listado.tickets[0].estado, 'analizada');
+});
+
+test('una entrega antigua o repetida no tapa la etiqueta humana más reciente', async (t) => {
+  const { crearBorrador, solicitar, detalle, enviarEventoGitHub, kv, valores, pendientes } = await escenario(t);
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  const ficha = `ticket:${id}`;
+  const anterior = datosEtiquetaHumana('enviada', '2026-11-21T10:00:00Z');
+  const posterior = datosEtiquetaHumana('analizada', '2026-11-21T10:00:01Z');
+  const base = await kv.get(ficha, 'json');
+  const entregaAnterior = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa';
+  const entregaPosterior = 'bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb';
+  assert.equal((await enviarEventoGitHub('issues', posterior, entregaPosterior)).status, 200);
+  assert.equal((await enviarEventoGitHub('issues', anterior, entregaAnterior)).status, 200);
+  assert.equal((await detalle(id)).estado, 'analizada');
+  assert.equal((await enviarEventoGitHub('issues', posterior, entregaPosterior)).status, 200);
+  assert.deepEqual(await kv.get(ficha, 'json'), base);
+  assert.equal((await detalle(id)).estado, 'analizada');
+  assert.equal([...valores.keys()].filter(clave => clave.startsWith('estado-inicial:')).length, 2);
+
+  const otroId = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: otroId })).status, 200);
+  await Promise.all(pendientes);
+  const otraEtiqueta = datosEtiquetaHumana('enviada', '2026-11-21T10:00:00Z');
+  otraEtiqueta.issue.number = 124;
+  assert.equal((await enviarEventoGitHub('issues', otraEtiqueta, entregaAnterior)).status, 200);
+  const listar = t.mock.method(kv, 'list');
+  const { tickets } = await (await solicitar('/tickets')).json();
+  assert.deepEqual(new Map(tickets.map((ticket: Ticket) => [ticket.ticket_id, ticket.estado])),
+    new Map([[id, 'analizada'], [otroId, 'enviada']]));
+  assert.equal(listar.mock.calls.filter(({ arguments: [opciones] }) =>
+    opciones?.prefix?.startsWith('estado-inicial:')).length, 1);
 });

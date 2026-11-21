@@ -403,7 +403,9 @@ Los eventos de GitHub pueden llegar fuera de orden. Una etiqueta
 `estado:analizada` conserva los estados `revision`, `curso` y `resuelta` ya
 registrados. Si el equipo había devuelto el ticket a `enviada` y vuelve a
 etiquetarlo como `analizada`, el historial refleja esa decisión cuando se
-hace visible el análisis completado.
+hace visible el análisis completado. El Worker registra las etiquetas humanas
+`enviada` y `analizada` en claves de entrega separadas de la ficha. Al consultar
+el ticket aplica la intención más reciente sin reescribir la conversación.
 
 ### El agente
 

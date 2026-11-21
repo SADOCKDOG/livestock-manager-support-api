@@ -37,6 +37,7 @@ interface PayloadIssue {
   issue?: {
     number?: number;
     state?: string;
+    updated_at?: string;
     labels?: Array<{ name?: string }>;
   };
   label?: { name?: string };
@@ -192,8 +193,14 @@ rutas.post('/github', async (c) => {
   const etiquetadoManual = evento === 'issues' && payload.action === 'labeled'
     && payload.issue?.state === 'open' && payload.sender?.type === 'User';
   const estadoDeEtiqueta = etiquetadoManual && etiqueta ? ETIQUETA_A_ESTADO[etiqueta] : undefined;
-  const etiquetaManual = estadoDeEtiqueta === 'enviada' || estadoDeEtiqueta === 'analizada' ? estadoDeEtiqueta : undefined;
-  const estado = etiquetaManual ?? estadoDesdePayload(payload, evento);
+  const entrega = c.req.header('X-GitHub-Delivery') ?? '';
+  const fecha = Date.parse(payload.issue?.updated_at ?? '');
+  const etiquetaManual = estadoDeEtiqueta === 'enviada' || estadoDeEtiqueta === 'analizada' ? {
+    estado: estadoDeEtiqueta,
+    fecha: Number.isFinite(fecha) ? fecha : Date.now(),
+    entrega: /^[0-9a-f-]{36}$/i.test(entrega) ? entrega.toLowerCase() : '',
+  } as const : undefined;
+  const estado = etiquetaManual?.estado ?? estadoDesdePayload(payload, evento);
   const respuesta = respuestaDesdePayload(payload, evento);
   if (!estado && !respuesta) return c.json({ ok: true, ignorado: 'sin cambios' });
 

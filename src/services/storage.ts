@@ -7,6 +7,7 @@
  *   ticket:<ticket_id>        -> Ticket (incluye las respuestas del equipo)
  *   analisis:<ticket_id>      -> resultado y primera respuesta automáticos
  *   analisis-reserva:<id>     -> fallo de persistencia de la primera respuesta
+ *   estado-inicial:<usuario>:<id>:<orden>:<entrega>:<estado> -> intención humana inicial
  *   confirmacion:<ticket_id>  -> comprobante si GitHub abrió el issue pero falló la ficha
  *   issue:<numero>            -> ticket_id          (para el webhook)
  *   ticket-usuario:<usuario>:<orden>:<id> -> índice de historial por ticket
@@ -46,6 +47,9 @@ interface ResultadoAnalisis {
 }
 
 type TicketBase = Ticket & { enviada_manual?: true; analisis_desde?: string };
+type EstadoInicial = 'enviada' | 'analizada';
+type IntencionEstadoInicial = { estado: EstadoInicial; fecha: number };
+type EntregaEstadoInicial = IntencionEstadoInicial & { entrega: string };
 
 export interface ConfirmacionPendiente {
   ticket: Ticket & { github_issue_number: number; descripcion: string; pasos_reproduccion: string[] };
@@ -57,15 +61,39 @@ function prefijoIndiceUsuario(userId: string): string {
 }
 
 function claveIndiceUsuario(ticket: Ticket): string {
-  // KV lista por nombre. El tiempo invertido deja las altas recientes primero.
-  const fecha = Math.max(0, Date.parse(ticket.created_at) || 0);
-  const orden = String(Number.MAX_SAFE_INTEGER - fecha).padStart(16, '0');
+  const orden = ordenCronologicoInverso(Date.parse(ticket.created_at));
   return `${prefijoIndiceUsuario(ticket.user_id)}${orden}:${ticket.ticket_id}`;
 }
 
-function incorporarResultado(ticket: TicketBase, resultado: ResultadoAnalisis | null): Ticket {
-  if (ticket.analisis_estado !== 'pendiente' || !resultado) return ticket;
+function ordenCronologicoInverso(fecha: number): string {
+  // KV lista por nombre. El tiempo invertido deja lo más reciente primero.
+  return String(Number.MAX_SAFE_INTEGER - Math.max(0, fecha || 0)).padStart(16, '0');
+}
 
+function prefijoEstadoInicial(userId: string): string {
+  return `estado-inicial:${encodeURIComponent(userId)}:`;
+}
+
+function estadoConIntencion(
+  ticket: TicketBase,
+  analisis: EstadoAnalisis | undefined,
+  intencion: IntencionEstadoInicial | null,
+): EstadoTicket {
+  if (RANGO_ESTADO[ticket.estado] > RANGO_ESTADO.analizada) return ticket.estado;
+  if (intencion?.estado === 'enviada' || (!intencion && ticket.enviada_manual)) return 'enviada';
+  if (analisis === 'completado' || (intencion?.estado === 'analizada' && analisis === undefined)) return 'analizada';
+  return ticket.estado;
+}
+
+function componerTicket(
+  ticket: TicketBase,
+  resultado: ResultadoAnalisis | null,
+  intencion: IntencionEstadoInicial | null,
+): Ticket {
+  const estado = estadoConIntencion(ticket, resultado?.analisis_estado ?? ticket.analisis_estado, intencion);
+  const fechaIntencion = intencion ? new Date(intencion.fecha).toISOString() : '';
+  const updated_at = fechaIntencion > ticket.updated_at ? fechaIntencion : ticket.updated_at;
+  if (!resultado) return { ...ticket, estado, updated_at };
   const { analisis_estado, respuesta } = resultado;
   const respuestas = [...(ticket.respuestas ?? []), respuesta]
     .sort((a, b) => a.fecha.localeCompare(b.fecha))
@@ -73,10 +101,8 @@ function incorporarResultado(ticket: TicketBase, resultado: ResultadoAnalisis | 
   return {
     ...ticket,
     analisis_estado,
-    estado: analisis_estado === 'completado' && ticket.estado === 'enviada' && !ticket.enviada_manual
-      ? 'analizada'
-      : ticket.estado,
-    updated_at: respuesta.fecha > ticket.updated_at ? respuesta.fecha : ticket.updated_at,
+    estado,
+    updated_at: respuesta.fecha > updated_at ? respuesta.fecha : updated_at,
     respuestas,
   };
 }
@@ -207,18 +233,70 @@ export class Almacen {
     return this.guardarReservaAnalisis(ticket.ticket_id, new Date(limite).toISOString());
   }
 
-  private async agregarResultadoAnalisis(ticket: TicketBase): Promise<Ticket> {
-    if (ticket.analisis_estado !== 'pendiente') return ticket;
+  private async leerResultadoAnalisis(ticket: TicketBase): Promise<ResultadoAnalisis | null> {
+    if (ticket.analisis_estado !== 'pendiente') return null;
     const id = ticket.ticket_id;
-    const resultado = await this.kv.get<ResultadoAnalisis>(`analisis:${id}`, 'json') ??
+    return await this.kv.get<ResultadoAnalisis>(`analisis:${id}`, 'json') ??
       await this.kv.get<ResultadoAnalisis>(`analisis-reserva:${id}`, 'json') ??
-      await this.guardarReservaVencida(ticket);
-    return incorporarResultado(ticket, resultado);
+      this.guardarReservaVencida(ticket);
+  }
+
+  private async guardarIntencionEstadoInicial(ticket: TicketBase, intencion: EntregaEstadoInicial): Promise<void> {
+    const orden = ordenCronologicoInverso(intencion.fecha);
+    const prefijo = prefijoEstadoInicial(ticket.user_id);
+    const id = encodeURIComponent(ticket.ticket_id);
+    const clave = `${prefijo}${id}:${orden}:${intencion.entrega}:${intencion.estado}`;
+    // Repetir una entrega escribe la misma clave y nunca el valor de la ficha.
+    await reintentarEscritura(async () => {
+      if ((await this.kv.get(clave, 'text')) !== '1') await this.kv.put(clave, '1');
+    });
+  }
+
+  private async leerIntencionesEstadoInicial(
+    userId: string, tickets: TicketBase[],
+  ): Promise<Map<string, IntencionEstadoInicial>> {
+    const prefijoUsuario = prefijoEstadoInicial(userId);
+    const pendientes = new Map(tickets.filter(ticket => RANGO_ESTADO[ticket.estado] <= RANGO_ESTADO.analizada)
+      .map(ticket => [encodeURIComponent(ticket.ticket_id), ticket.ticket_id]));
+    const intenciones = new Map<string, IntencionEstadoInicial>();
+    const unico = pendientes.size === 1 ? pendientes.keys().next().value : undefined;
+    const prefix = unico === undefined ? prefijoUsuario : `${prefijoUsuario}${unico}:`;
+    let cursor: string | undefined;
+    while (pendientes.size) {
+      const pagina = await this.kv.list({ prefix, limit: unico === undefined ? 1_000 : 1, cursor });
+      for (const { name } of pagina.keys) {
+        const [id, orden, , estado] = name.slice(prefijoUsuario.length).split(':');
+        if (!id || (estado !== 'enviada' && estado !== 'analizada')) continue;
+        const ticketId = pendientes.get(id);
+        const fecha = Number.MAX_SAFE_INTEGER - Number(orden);
+        if (ticketId === undefined || !Number.isFinite(fecha)) continue;
+        intenciones.set(ticketId, { estado, fecha });
+        pendientes.delete(id);
+      }
+      if (pagina.list_complete) break;
+      cursor = pagina.cursor;
+    }
+    return intenciones;
+  }
+
+  private async leerIntencionEstadoInicial(ticket: TicketBase): Promise<IntencionEstadoInicial | null> {
+    const intenciones = await this.leerIntencionesEstadoInicial(ticket.user_id, [ticket]);
+    return intenciones.get(ticket.ticket_id) ?? null;
+  }
+
+  private async agregarResultadoAnalisis(ticket: TicketBase): Promise<Ticket> {
+    const [resultado, intencion] = await Promise.all([
+      this.leerResultadoAnalisis(ticket),
+      this.leerIntencionEstadoInicial(ticket),
+    ]);
+    return componerTicket(ticket, resultado, intencion);
   }
 
   async admiteEtiquetaAnalizada(ticketId: string): Promise<boolean | null> {
     const ticket = await this.obtenerTicketBase(ticketId);
-    return ticket ? ticket.estado === 'enviada' && !ticket.enviada_manual : null;
+    if (!ticket) return null;
+    return ticket.estado === 'enviada' &&
+      estadoConIntencion(ticket, 'completado', await this.leerIntencionEstadoInicial(ticket)) === 'analizada';
   }
 
   async obtenerTicket(ticketId: string, userId: string): Promise<Ticket | null> {
@@ -269,13 +347,15 @@ export class Almacen {
     const reservas = await this.leerRegistros<ResultadoAnalisis>(
       sinResultado.map(ticket => `analisis-reserva:${ticket.ticket_id}`),
     );
+    const intenciones = await this.leerIntencionesEstadoInicial(userId, tickets);
 
     return Promise.all(tickets.map(async (ticket) => {
-      if (ticket.analisis_estado !== 'pendiente') return ticket;
-      const resultado = resultados.get(`analisis:${ticket.ticket_id}`) ??
-        reservas.get(`analisis-reserva:${ticket.ticket_id}`) ??
-        await this.guardarReservaVencida(ticket);
-      return incorporarResultado(ticket, resultado);
+      const resultado = ticket.analisis_estado === 'pendiente' ?
+        resultados.get(`analisis:${ticket.ticket_id}`) ??
+          reservas.get(`analisis-reserva:${ticket.ticket_id}`) ??
+          await this.guardarReservaVencida(ticket) : null;
+      const intencion = intenciones.get(ticket.ticket_id) ?? null;
+      return componerTicket(ticket, resultado, intencion);
     }));
   }
 
@@ -292,22 +372,21 @@ export class Almacen {
    */
   async aplicarEventoDeIssue(
     numeroIssue: number,
-    cambios: { estado?: EstadoTicket; respuesta?: RespuestaTicket; etiquetaManual?: 'enviada' | 'analizada' },
+    cambios: { estado?: EstadoTicket; respuesta?: RespuestaTicket; etiquetaManual?: EntregaEstadoInicial },
   ): Promise<Ticket | null> {
     const ticketId = await this.kv.get(`issue:${numeroIssue}`, 'text');
     if (!ticketId) return null;
     const ticket = await this.obtenerTicketBase(ticketId);
     if (!ticket) return null;
+    if (cambios.etiquetaManual) {
+      await this.guardarIntencionEstadoInicial(ticket, cambios.etiquetaManual);
+      return this.agregarResultadoAnalisis(ticket).catch(() => ticket);
+    }
 
-    // Deshacer «enviada» manual permite mostrar el análisis cuando se haga
-    // visible. La etiqueta por sí sola no prueba que haya un resultado útil.
-    const permiteAnalizada = cambios.etiquetaManual === 'analizada' && ticket.estado === 'enviada' &&
-      ticket.enviada_manual && ticket.analisis_estado !== 'fallido';
     const ignorarEstadoAnalizada =
       cambios.estado === 'analizada' &&
       (ticket.analisis_estado === 'pendiente' || ticket.analisis_estado === 'fallido' ||
         RANGO_ESTADO[ticket.estado] > RANGO_ESTADO.analizada);
-    const fijaEnviada = cambios.etiquetaManual === 'enviada' && !ticket.enviada_manual;
 
     // Un evento que no aporta nada no debe escribir. KV no tiene escrituras
     // condicionales y sus lecturas van con retraso, asi que este metodo lee,
@@ -320,12 +399,8 @@ export class Almacen {
     // nueva, no hay nada que guardar.
     const sinCambios =
       !cambios.respuesta &&
-      !fijaEnviada && !permiteAnalizada &&
       (!cambios.estado || ignorarEstadoAnalizada || cambios.estado === ticket.estado);
     if (sinCambios) return this.agregarResultadoAnalisis(ticket).catch(() => ticket);
-
-    if (fijaEnviada) ticket.enviada_manual = true;
-    if (permiteAnalizada) delete ticket.enviada_manual;
 
     if (cambios.estado && !ignorarEstadoAnalizada) {
       ticket.estado = cambios.estado;

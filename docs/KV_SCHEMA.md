@@ -33,6 +33,7 @@ interface Usuario {
 | `ticket:<ticket_id>` | `Ticket` (JSON) | — | Ficha base con estado y mensajes del equipo y del usuario |
 | `analisis:<ticket_id>` | `ResultadoAnalisis` (JSON) | — | Resultado final y primera respuesta automática |
 | `analisis-reserva:<ticket_id>` | `ResultadoAnalisis` (JSON) | — | Acuse persistente y `fallido` cuando falta el resultado principal |
+| `estado-inicial:<usuario>:<ticket_id>:<orden>:<entrega>:<estado>` | `1` (texto) | — | Intención humana de poner `enviada` o `analizada` |
 | `confirmacion:<ticket_id>` | `ConfirmacionPendiente` (JSON) | 86400 s (24 h) | Ficha y contexto confirmados si GitHub ya abrió el issue y falló la escritura de la ficha |
 | `issue:<numero>` | `ticket_id` (texto) | — | Mapeo número de issue GitHub → ticket (para el webhook) |
 | `ticket-usuario:<user_id_codificado>:<orden>:<ticket_id>` | `ticket_id` (texto) | — | Entrada de historial independiente, orden lexicográfico de más reciente a más antigua |
@@ -86,12 +87,17 @@ El Worker escribe el resultado y la primera respuesta juntos en
 `analisis:<ticket_id>` y los combina con la ficha al consultar la incidencia.
 Así, los webhooks pueden modificar la ficha sin sobrescribir la primera
 respuesta. Una respuesta útil muestra `completado` y `analizada` si el ticket
-sigue en su estado inicial. La ficha base guarda `enviada_manual: true` si un
-mantenedor elige expresamente volver a `enviada`. El equipo puede volver a
-`analizada` mediante una etiqueta explícita. El Worker retira
-`enviada_manual` al recibirla y proyecta `analizada` cuando el resultado
-completado es visible. La etiqueta respeta los estados que ya avanzaron a
-`revision`, `curso` o `resuelta`.
+sigue en su estado inicial. Las etiquetas humanas `enviada` y `analizada` se
+escriben como entregas separadas, sin tocar la ficha. La consulta aplica
+la entrega más reciente y respeta los estados `revision`, `curso` y
+`resuelta` de la ficha. La intención `analizada` queda registrada aunque
+todavía falte leer el resultado completado.
+
+Para ordenar las entregas se usa `issue.updated_at` del evento, o la fecha de
+recepción si falta. El identificador de entrega permite reutilizar la clave
+al reenviar el mismo evento fechado y desempata marcas de tiempo idénticas.
+El listado agrupa las lecturas por prefijo de usuario. Si no hay entregas
+visibles, conserva el indicador `enviada_manual` de fichas antiguas.
 
 El resultado `fallido` conserva el estado del ticket y aporta un acuse. Si
 las tres escrituras del resultado fallan, el Worker intenta dejar ese acuse en
