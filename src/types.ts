@@ -159,6 +159,8 @@ export interface BorradorTicket {
   posible_causa?: string;
   /** Texto del POST original, añadido por el servidor solo al guardar en KV. */
   descripcion_original?: string;
+  /** Distingue en KV el borrador en texto plano del formato escapado anterior. */
+  formato_texto?: 'plano';
 }
 
 /** Contexto del dispositivo que acompana al reporte. */

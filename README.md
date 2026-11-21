@@ -170,15 +170,17 @@ ya abrió una incidencia puede seguir hablando de ella aunque su licencia caduqu
 `POST /tickets` acepta hasta 4.000 unidades UTF-16 en `descripcion`, medidas antes
 de limpiar el texto. Si se supera el límite, devuelve HTTP 400 con un mensaje de
 validación. El Worker guarda el texto recibido íntegro como `descripcion_original`
-en el borrador temporal. Para la IA usa una copia con la limpieza y el límite
-existentes.
+en el borrador temporal. Para la IA normaliza los espacios, los saltos y los
+caracteres de control en una copia sujeta al mismo límite.
 
 `POST /tickets/confirm` copia `descripcion_original` del borrador asociado al
 usuario e ignora el campo homónimo del cliente. Guarda también el título, la
 descripción y los pasos confirmados, la severidad del borrador, la posible causa
 sugerida por la IA y el estado de análisis inicial `pendiente`.
 
-`GET /tickets/:id` devuelve `descripcion_original` íntegra y los campos
+El borrador y la ficha usan texto plano en los campos estructurados. El Worker
+escapa el texto al construir la publicación en GitHub. `GET /tickets/:id`
+devuelve `descripcion_original` íntegra y los campos
 `descripcion`, `pasos_reproduccion`, `severidad`, `posible_causa`, `analisis_estado`
 y `respuestas`. El cliente debe renderizar el texto como texto plano. Si el
 registro anterior carece de `descripcion_original`, el detalle devuelve `null`.

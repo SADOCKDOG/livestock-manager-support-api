@@ -83,13 +83,15 @@ interface BorradorTicket {
   severidad: 'alta' | 'media' | 'baja';
   posible_causa?: string;   // hipótesis técnica de la IA, nunca código
   descripcion_original?: string; // añadido al persistir, ausente en borradores antiguos
+  formato_texto?: 'plano'; // añadido al persistir, ausente en borradores con escape HTML antiguo
 }
 ```
 
 El servidor guarda `descripcion_original` como texto plano, con un máximo de
 4.000 unidades UTF-16 en `POST /tickets`. Al confirmar un borrador propio, copia
-el valor de KV al ticket. La respuesta inicial del borrador contiene la versión
-estructurada para revisión.
+el valor de KV al ticket. Los campos estructurados se conservan como texto
+plano en KV y en las respuestas de la API. Los borradores anteriores que sigan
+activos pueden confirmarse durante su TTL y el servidor recupera su texto plano.
 
 ## Claves de rate limiting
 
@@ -162,7 +164,7 @@ a1b2c3d4
 ["tic-550e8400...", "tic-11111111..."]
 
 // borrador:<ticket_id>   (JSON)
-{ "ticket_id": "...", "user_id": "a1b2c3d4", "titulo": "...", "descripcion": "...", "descripcion_original": "...", "pasos_reproduccion": [], "severidad": "media" }
+{ "ticket_id": "...", "user_id": "a1b2c3d4", "titulo": "...", "descripcion": "...", "descripcion_original": "...", "pasos_reproduccion": [], "severidad": "media", "formato_texto": "plano" }
 ```
 
 ## Cómo se usa desde el código

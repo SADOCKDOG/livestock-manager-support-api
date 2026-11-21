@@ -27,7 +27,15 @@ import { ACUSE_DE_RESERVA, comentarioDelAgente, comentarioDelUsuario } from '../
 import { Almacen } from '../services/storage';
 import { requiereLicencia, requiereSesion } from '../middleware/auth';
 import { limitarTickets } from '../middleware/rateLimit';
-import { bloqueContexto, limpiarPasos, limpiarTexto, limpiarTitulo, LIMITES } from '../utils/sanitize';
+import {
+  bloqueContexto,
+  desescaparHtml,
+  limpiarTexto,
+  normalizarPasos,
+  normalizarTexto,
+  normalizarTitulo,
+  LIMITES,
+} from '../utils/sanitize';
 import type {
   BorradorTicket,
   ContextoApp,
@@ -54,13 +62,13 @@ function componerCuerpoIssue(
   contexto: ContextoApp,
   ticketId: string,
 ): string {
-  const partes = [descripcion];
+  const partes = [limpiarTexto(descripcion, LIMITES.descripcion)];
 
   if (pasos.length) {
     partes.push(
       '',
       '## Pasos para reproducirlo',
-      ...pasos.map((p, i) => `${i + 1}. ${p}`),
+      ...pasos.map((p, i) => `${i + 1}. ${limpiarTexto(p, LIMITES.paso)}`),
     );
   }
 
@@ -213,7 +221,7 @@ rutas.post('/', requiereSesion, requiereLicencia, limitarTickets, async (c) => {
     }, 400);
   }
 
-  const descripcion = limpiarTexto(descripcionOriginal, LIMITES.descripcion);
+  const descripcion = normalizarTexto(descripcionOriginal, LIMITES.descripcion);
   if (descripcion.length < 10) {
     return c.json({ error: 'Describe el problema con algo mas de detalle' }, 400);
   }
@@ -235,7 +243,11 @@ rutas.post('/', requiereSesion, requiereLicencia, limitarTickets, async (c) => {
   );
 
   const almacen = new Almacen(c.env.TICKETS_KV);
-  await almacen.guardarBorrador({ ...borrador, descripcion_original: descripcionOriginal }, usuario.user_id);
+  await almacen.guardarBorrador({
+    ...borrador,
+    descripcion_original: descripcionOriginal,
+    formato_texto: 'plano',
+  }, usuario.user_id);
 
   return c.json({ borrador, contexto });
 });
@@ -263,15 +275,24 @@ rutas.post('/confirm', requiereSesion, requiereLicencia, limitarTickets, async (
     return c.json({ error: 'Ese borrador no es tuyo' }, 403);
   }
 
-  // El usuario puede haber editado el borrador: se vuelve a limpiar.
-  const titulo = limpiarTitulo(cuerpo.titulo ?? borrador.titulo) || borrador.titulo;
-  const descripcion =
-    limpiarTexto(cuerpo.descripcion ?? borrador.descripcion, LIMITES.descripcion) ||
-    borrador.descripcion;
+  // Los borradores anteriores pueden seguir activos durante su TTL. Si se
+  // reenvía su contenido sin editar, se recupera el texto antes del escape.
+  const recuperarTexto = borrador.formato_texto === 'plano' ? (texto: string) => texto : desescaparHtml;
+  const tituloEditado = normalizarTitulo(cuerpo.titulo);
+  const titulo = tituloEditado && tituloEditado !== borrador.titulo
+    ? tituloEditado
+    : recuperarTexto(borrador.titulo);
+  const descripcionEditada = normalizarTexto(cuerpo.descripcion, LIMITES.descripcion);
+  const descripcion = descripcionEditada && descripcionEditada !== borrador.descripcion
+    ? descripcionEditada
+    : recuperarTexto(borrador.descripcion);
   const pasos = cuerpo.pasos_reproduccion
-    ? limpiarPasos(cuerpo.pasos_reproduccion)
-    : borrador.pasos_reproduccion;
+    ? normalizarPasos(cuerpo.pasos_reproduccion).map((paso) => (
+      borrador.pasos_reproduccion.includes(paso) ? recuperarTexto(paso) : paso
+    ))
+    : borrador.pasos_reproduccion.map(recuperarTexto);
   const severidad: Severidad = borrador.severidad;
+  const causa = borrador.posible_causa ? recuperarTexto(borrador.posible_causa) : undefined;
 
   const contexto: ContextoApp = {
     version_app: cuerpo.contexto?.version_app,
@@ -283,7 +304,7 @@ rutas.post('/confirm', requiereSesion, requiereLicencia, limitarTickets, async (
   let numeroIssue: number;
   try {
     numeroIssue = await crearIssue(c.env, {
-      titulo,
+      titulo: limpiarTexto(titulo, LIMITES.titulo),
       cuerpo: componerCuerpoIssue(descripcion, pasos, contexto, ticketId),
       severidad,
     });
@@ -294,11 +315,11 @@ rutas.post('/confirm', requiereSesion, requiereLicencia, limitarTickets, async (
 
   // La hipotesis de la IA va aparte, como comentario: no es un diagnostico
   // confirmado y no debe leerse como parte del reporte del usuario.
-  if (borrador.posible_causa) {
+  if (causa) {
     await comentarIssue(
       c.env,
       numeroIssue,
-      `**Hipotesis generada automaticamente** (sin verificar):\n\n${borrador.posible_causa}`,
+      `**Hipotesis generada automaticamente** (sin verificar):\n\n${limpiarTexto(causa, LIMITES.causa)}`,
     );
   }
 
@@ -319,7 +340,7 @@ rutas.post('/confirm', requiereSesion, requiereLicencia, limitarTickets, async (
     descripcion_original: borrador.descripcion_original,
     descripcion,
     pasos_reproduccion: pasos,
-    posible_causa: borrador.posible_causa,
+    posible_causa: causa,
     analisis_estado: 'pendiente',
     created_at: ahora,
     updated_at: ahora,

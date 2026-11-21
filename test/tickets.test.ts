@@ -40,11 +40,11 @@ const secreto = 'secreto-para-pruebas-locales';
 const fecha = '2026-11-01T12:00:00.000Z';
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const datosIA = {
-  titulo: 'Pantalla de pesaje',
-  descripcion: 'La pantalla no guarda el peso.',
-  pasos_reproduccion: ['Abrir la pantalla de pesaje'],
+  titulo: 'Pantalla de pesaje < 10 & registro',
+  descripcion: 'La pantalla no guarda el peso < 10 & muestra &lt;.',
+  pasos_reproduccion: ['Introducir un peso < 10 & guardar'],
   severidad: 'alta',
-  posible_causa: 'La confirmación de guardado podría no llegar.',
+  posible_causa: 'La confirmación podría fallar con peso < 10 & modo manual.',
 };
 const fuenteSensible = '  Aquí no carga 🐄\r\n\r\n\r\n\r\n<b>texto</b> & «registro»\n';
 const reporte = fuenteSensible + '<'.repeat(LIMITES.descripcion - fuenteSensible.length - 1) + ' ';
@@ -119,7 +119,13 @@ async function escenario(t: TestContext) {
     }, env, { waitUntil: (promesa: Promise<unknown>) => pendientes.push(promesa) } as ExecutionContext);
   }
 
-  return { solicitar, kv, valores, llamarIA, github };
+  function issueCreado() {
+    const creacion = github.mock.calls.find(({ arguments: [url] }) => String(url).endsWith('/issues'));
+    assert.ok(creacion);
+    return JSON.parse(String(creacion.arguments[1]?.body));
+  }
+
+  return { solicitar, kv, valores, llamarIA, github, issueCreado };
 }
 
 test('POST /tickets conserva el reporte íntegro en el borrador del servidor', async (t) => {
@@ -131,6 +137,7 @@ test('POST /tickets conserva el reporte íntegro en el borrador del servidor', a
   const guardado = await kv.get(`borrador:${borrador.ticket_id}`, 'json');
   assert.equal(guardado.descripcion_original === reporte, true, 'el borrador conserva el texto exacto');
   assert.equal(Object.hasOwn(borrador, 'descripcion_original'), false);
+  assert.equal(Object.hasOwn(borrador, 'formato_texto'), false);
   assert.equal(valores.has(`ticket:${borrador.ticket_id}`), false);
   assert.equal(github.mock.callCount(), 0);
 });
@@ -146,21 +153,22 @@ test('POST /tickets rechaza un reporte que supera el límite antes de invocar IA
   assert.deepEqual([...valores.keys()], [`usuario:${userId}`]);
 });
 
-test('la confirmación conserva la fuente del servidor y el detalle incluye la ficha completa', async (t) => {
-  const { solicitar, kv } = await escenario(t);
+test('la confirmación conserva la fuente del servidor y el detalle incluye la ficha editada como texto plano', async (t) => {
+  const { solicitar, kv, github, issueCreado } = await escenario(t);
   const respuesta = await solicitar('/tickets', { descripcion: reporte });
   assert.equal(respuesta.status, 200);
   const { borrador } = await respuesta.json();
   const id = borrador.ticket_id;
   const confirmacion = await solicitar('/tickets/confirm', {
     ticket_id: id,
-    titulo: 'Pesaje revisado',
-    descripcion: 'Un resumen editado por el usuario.',
-    pasos_reproduccion: ['Introducir un peso', 'Guardar'],
+    titulo: 'Pesaje revisado < 10 & registro',
+    descripcion: 'Ganado < 10 & registro con etiqueta literal &lt;.',
+    pasos_reproduccion: ['Introducir un peso < 10', 'Guardar & salir'],
     descripcion_original: 'Una fuente manipulada por el cliente.',
   });
   assert.equal(confirmacion.status, 200);
   const ticket = await kv.get(`ticket:${id}`, 'json');
+  assert.equal(ticket.descripcion, 'Ganado < 10 & registro con etiqueta literal &lt;.');
   assert.equal(ticket.descripcion_original === reporte, true, 'el ticket conserva la fuente del servidor');
   assert.equal(await kv.get(`borrador:${id}`), null);
 
@@ -168,13 +176,22 @@ test('la confirmación conserva la fuente del servidor y el detalle incluye la f
   assert.equal(respuestaDetalle.status, 200);
   const detalle = await respuestaDetalle.json();
   assert.equal(detalle.descripcion_original === reporte, true, 'el detalle devuelve la fuente íntegra');
-  assert.equal(detalle.titulo, 'Pesaje revisado');
-  assert.equal(detalle.descripcion, 'Un resumen editado por el usuario.');
-  assert.deepEqual(detalle.pasos_reproduccion, ['Introducir un peso', 'Guardar']);
+  assert.equal(detalle.titulo, 'Pesaje revisado < 10 & registro');
+  assert.equal(detalle.descripcion, 'Ganado < 10 & registro con etiqueta literal &lt;.');
+  assert.deepEqual(detalle.pasos_reproduccion, ['Introducir un peso < 10', 'Guardar & salir']);
   assert.equal(detalle.severidad, datosIA.severidad);
   assert.equal(detalle.posible_causa, datosIA.posible_causa);
   assert.equal(detalle.analisis_estado, 'pendiente');
   assert.deepEqual(detalle.respuestas, []);
+
+  const issue = issueCreado();
+  assert.equal(issue.title, 'Pesaje revisado &lt; 10 &amp; registro');
+  assert.equal(issue.body.split('\n')[0], 'Ganado &lt; 10 &amp; registro con etiqueta literal &amp;lt;.');
+  assert.match(issue.body, /1\. Introducir un peso &lt; 10\n2\. Guardar &amp; salir/);
+  const comentario = github.mock.calls.find(({ arguments: [url] }) => String(url).endsWith('/comments'));
+  assert.ok(comentario);
+  const causa = JSON.parse(String(comentario.arguments[1]?.body));
+  assert.match(causa.body, /peso &lt; 10 &amp; modo manual\.$/);
 
   const respuestaLista = await solicitar('/tickets');
   assert.equal(respuestaLista.status, 200);
@@ -185,6 +202,53 @@ test('la confirmación conserva la fuente del servidor y el detalle incluye la f
   for (const campo of ['descripcion_original', 'descripcion', 'pasos_reproduccion', 'posible_causa']) {
     assert.equal(Object.hasOwn(tickets[0], campo), false);
   }
+});
+
+test('la confirmación sin ediciones conserva el texto plano del borrador y escapa el issue una vez', async (t) => {
+  const { solicitar, issueCreado } = await escenario(t);
+  const respuesta = await solicitar('/tickets', { descripcion: reporte });
+  assert.equal(respuesta.status, 200);
+  const { borrador } = await respuesta.json();
+  const confirmacion = await solicitar('/tickets/confirm', { ticket_id: borrador.ticket_id });
+  assert.equal(confirmacion.status, 200);
+  const detalle = await (await solicitar(`/tickets/${borrador.ticket_id}`)).json();
+  const issue = issueCreado();
+
+  assert.deepEqual({
+    borrador: borrador.descripcion,
+    detalle: detalle.descripcion,
+    issue: issue.body.split('\n')[0],
+  }, {
+    borrador: datosIA.descripcion,
+    detalle: datosIA.descripcion,
+    issue: 'La pantalla no guarda el peso &lt; 10 &amp; muestra &amp;lt;.',
+  });
+});
+
+test('la confirmación admite un borrador anterior ya escapado y su descripción reenviada', async (t) => {
+  const { solicitar, kv, issueCreado } = await escenario(t);
+  const id = 'borrador-legado';
+  const descripcionAnterior = 'La pantalla no guarda el peso &lt; 10 &amp; muestra &amp;lt;.';
+  await kv.put(`borrador:${id}`, JSON.stringify({
+    ...datosIA,
+    ticket_id: id,
+    user_id: userId,
+    titulo: 'Pantalla de pesaje &lt; 10 &amp; registro',
+    descripcion: descripcionAnterior,
+    pasos_reproduccion: ['Introducir un peso &lt; 10 &amp; guardar'],
+    posible_causa: 'La confirmación podría fallar con peso &lt; 10 &amp; modo manual.',
+  }));
+  const confirmacion = await solicitar('/tickets/confirm', { ticket_id: id, descripcion: descripcionAnterior });
+  assert.equal(confirmacion.status, 200);
+  const detalle = await (await solicitar(`/tickets/${id}`)).json();
+  const issue = issueCreado();
+  assert.deepEqual({ detalle: detalle.descripcion, issue: issue.body.split('\n')[0] }, {
+    detalle: datosIA.descripcion,
+    issue: descripcionAnterior,
+  });
+  assert.equal(detalle.titulo, datosIA.titulo);
+  assert.deepEqual(detalle.pasos_reproduccion, datosIA.pasos_reproduccion);
+  assert.equal(detalle.posible_causa, datosIA.posible_causa);
 });
 
 test('el detalle de un ticket legado devuelve null para la descripción original ausente', async (t) => {

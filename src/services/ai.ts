@@ -15,7 +15,7 @@
  */
 
 import type { BorradorTicket, ContextoApp, Severidad } from '../types.ts';
-import { limpiarPasos, limpiarTexto, limpiarTitulo, LIMITES } from '../utils/sanitize.ts';
+import { limpiarTexto, normalizarPasos, normalizarTexto, normalizarTitulo, LIMITES } from '../utils/sanitize.ts';
 import { detalleError } from '../utils/errores.ts';
 import { recuperarConocimiento } from './conocimiento.ts';
 
@@ -142,8 +142,8 @@ function borradorDeReserva(ticketId: string, descripcion: string): BorradorTicke
   const primeraLinea = descripcion.split('\n')[0] ?? 'Incidencia sin titulo';
   return {
     ticket_id: ticketId,
-    titulo: limpiarTitulo(primeraLinea.slice(0, 100)),
-    descripcion: limpiarTexto(descripcion, LIMITES.descripcion),
+    titulo: normalizarTitulo(primeraLinea.slice(0, 100)),
+    descripcion: normalizarTexto(descripcion, LIMITES.descripcion),
     pasos_reproduccion: [],
     severidad: 'media',
   };
@@ -184,19 +184,19 @@ export async function estructurarReporte(
     ? (bruto.severidad as Severidad)
     : 'media';
 
-  // Todo lo que devuelve la IA se limpia igual que si lo hubiera escrito el
-  // usuario: puede haber repetido una inyeccion contenida en el texto original.
+  // El borrador se conserva en texto plano para que el usuario lo pueda editar.
+  // Los límites de longitud también se aplican al contenido generado por la IA.
   const borrador: BorradorTicket = {
     ticket_id: ticketId,
-    titulo: limpiarTitulo(bruto.titulo) || 'Incidencia sin titulo',
+    titulo: normalizarTitulo(bruto.titulo) || 'Incidencia sin titulo',
     descripcion:
-      limpiarTexto(bruto.descripcion, LIMITES.descripcion) ||
-      limpiarTexto(descripcionUsuario, LIMITES.descripcion),
-    pasos_reproduccion: limpiarPasos(bruto.pasos_reproduccion),
+      normalizarTexto(bruto.descripcion, LIMITES.descripcion) ||
+      normalizarTexto(descripcionUsuario, LIMITES.descripcion),
+    pasos_reproduccion: normalizarPasos(bruto.pasos_reproduccion),
     severidad,
   };
 
-  const causa = limpiarTexto(bruto.posible_causa, LIMITES.causa);
+  const causa = normalizarTexto(bruto.posible_causa, LIMITES.causa);
   if (causa) borrador.posible_causa = causa;
 
   return borrador;
