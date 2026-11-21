@@ -60,7 +60,13 @@ export const RANGO_ESTADO: Record<EstadoTicket, number> = {
   resuelta: 4,
 };
 
-export type Severidad = 'alta' | 'media' | 'baja';
+const SEVERIDADES = ['alta', 'media', 'baja'] as const;
+
+export type Severidad = typeof SEVERIDADES[number];
+
+export function esSeveridad(valor: unknown): valor is Severidad {
+  return SEVERIDADES.some(severidad => severidad === valor);
+}
 
 export type EstadoAnalisis = 'pendiente' | 'completado' | 'fallido';
 

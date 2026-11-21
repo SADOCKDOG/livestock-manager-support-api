@@ -42,12 +42,12 @@ import {
   normalizarTitulo,
   LIMITES,
 } from '../utils/sanitize';
+import { esSeveridad } from '../types';
 import type {
   BorradorTicket,
   ContextoApp,
   Env,
   EstadoTicket,
-  Severidad,
   Ticket,
   Variables,
 } from '../types';
@@ -340,6 +340,10 @@ rutas.post('/confirm', requiereSesion, requiereLicencia, async (c) => {
   if (typeof ticketId !== 'string') {
     return c.json({ error: 'Falta el identificador del borrador' }, 400);
   }
+  const severidadElegida: unknown = cuerpo.severidad;
+  if (severidadElegida !== undefined && !esSeveridad(severidadElegida)) {
+    return c.json({ error: 'La severidad debe ser alta, media o baja.' }, 400);
+  }
 
   const usuario = c.get('usuario');
   const almacen = new Almacen(c.env.TICKETS_KV);
@@ -386,7 +390,7 @@ rutas.post('/confirm', requiereSesion, requiereLicencia, async (c) => {
       borrador.pasos_reproduccion.includes(paso) ? recuperarTexto(paso) : paso
     ))
     : borrador.pasos_reproduccion.map(recuperarTexto);
-  const severidad: Severidad = borrador.severidad;
+  const severidad = severidadElegida ?? borrador.severidad;
   const causa = borrador.posible_causa ? recuperarTexto(borrador.posible_causa) : undefined;
 
   const contexto: ContextoApp = {

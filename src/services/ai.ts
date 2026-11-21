@@ -14,7 +14,7 @@
  * Cambiar de proveedor solo deberia tocar `llamarProveedor()`.
  */
 
-import type { BorradorTicket, ContextoApp, Severidad } from '../types.ts';
+import { esSeveridad, type BorradorTicket, type ContextoApp } from '../types.ts';
 import { limpiarTexto, normalizarPasos, normalizarTexto, normalizarTitulo, LIMITES } from '../utils/sanitize.ts';
 import { recuperarConocimiento } from './conocimiento.ts';
 
@@ -98,8 +98,6 @@ Formato exacto:
   "severidad": "alta" | "media" | "baja",
   "posible_causa": "hipotesis breve, opcional"
 }`;
-
-const SEVERIDADES: Severidad[] = ['alta', 'media', 'baja'];
 
 /**
  * Texto util de lo que devuelve Workers AI.
@@ -211,9 +209,7 @@ export async function estructurarReporte(
   }
 
   const bruto = resultado.valor;
-  const severidad = SEVERIDADES.includes(bruto.severidad as Severidad)
-    ? (bruto.severidad as Severidad)
-    : 'media';
+  const severidad = esSeveridad(bruto.severidad) ? bruto.severidad : 'media';
 
   // El borrador se conserva en texto plano para que el usuario lo pueda editar.
   // Los límites de longitud también se aplican al contenido generado por la IA.

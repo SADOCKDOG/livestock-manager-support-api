@@ -1495,3 +1495,35 @@ test('la confirmación provisional se conserva al llegar la fecha de cierre y no
   assert.equal(otroCierre.confirmada_at, null);
   assert.deepEqual(await kv.get(`ticket:${id}`, 'json'), ficha);
 });
+
+for (const [elegida, esperada] of [
+  ['alta', 'alta'],
+  ['media', 'media'],
+  ['baja', 'baja'],
+  [undefined, 'alta'],
+] as const) {
+  test(`la confirmación guarda la severidad ${elegida ?? 'sugerida'} en el ticket y en GitHub`, async (t) => {
+    const { crearBorrador, solicitar, detalle, issueCreado, kv } = await escenario(t);
+    const id = await crearBorrador();
+    const confirmacion = await solicitar('/tickets/confirm', { ticket_id: id, severidad: elegida });
+    assert.equal(confirmacion.status, 200);
+    assert.equal((await kv.get(`ticket:${id}`, 'json')).severidad, esperada);
+    assert.equal((await detalle(id)).severidad, esperada);
+    assert.deepEqual(issueCreado().labels, ['estado:enviada', `severidad:${esperada}`]);
+  });
+}
+
+test('la confirmación rechaza severidades inválidas sin escribir en KV ni crear un issue', async (t) => {
+  const { crearBorrador, solicitar, valores, github, pendientes } = await escenario(t);
+  const id = await crearBorrador();
+  const antes = [...valores];
+
+  for (const severidad of ['crítica', 'ALTA', '', 1, null, ['alta']]) {
+    const respuesta = await solicitar('/tickets/confirm', { ticket_id: id, severidad });
+    assert.equal(respuesta.status, 400);
+    assert.match((await respuesta.json()).error, /severidad/i);
+  }
+  assert.deepEqual([...valores], antes);
+  assert.equal(github.mock.callCount(), 0);
+  assert.equal(pendientes.length, 0);
+});

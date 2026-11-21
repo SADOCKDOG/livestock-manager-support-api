@@ -51,7 +51,7 @@ interface Ticket {
   user_id: string;
   estado: 'enviada' | 'analizada' | 'revision' | 'curso' | 'resuelta';
   titulo: string;
-  severidad: 'alta' | 'media' | 'baja';
+  severidad: 'alta' | 'media' | 'baja'; // elección confirmada o sugerencia del borrador
   descripcion_original?: string;  // texto íntegro recibido en POST /tickets
   descripcion?: string;           // descripción estructurada confirmada
   pasos_reproduccion?: string[];  // pasos confirmados

@@ -175,8 +175,14 @@ caracteres de control en una copia sujeta al mismo límite.
 
 `POST /tickets/confirm` copia `descripcion_original` del borrador asociado al
 usuario e ignora el campo homónimo del cliente. Guarda también el título, la
-descripción y los pasos confirmados, la severidad del borrador, la posible causa
-sugerida por la IA y el estado de análisis inicial `pendiente`.
+descripción y los pasos confirmados, la posible causa sugerida por la IA y el
+estado de análisis inicial `pendiente`.
+
+El cuerpo de la confirmación admite `severidad` con `alta`, `media` o `baja`.
+El valor elegido se guarda en la ficha y determina la etiqueta del issue. Si
+se omite, el Worker usa la sugerencia del borrador. Cualquier otro valor
+devuelve HTTP 400 antes de registrar el ticket. Si el proveedor de IA no
+sugiere una severidad válida, el borrador propone `media`.
 
 El borrador y la ficha usan texto plano en los campos estructurados. El Worker
 escapa el texto al construir la publicación en GitHub. `GET /tickets/:id`
