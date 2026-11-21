@@ -52,7 +52,7 @@ export function registrarResultadoIA(
   fase: FaseIA,
   resultado: 'completado' | 'fallido' | 'reintento' | 'reserva' | 'sincronizacion_omitida',
   categoria?: CategoriaIA | 'github' | 'persistencia' | 'interno' | 'ticket_no_visible'
-    | 'indices' | 'cuota' | 'limpieza_borrador',
+    | 'indices' | 'cuota' | 'limpieza_borrador' | 'comprobante',
 ): void {
   const datos = { ticket_id: ticketId, fase, resultado, ...(categoria && { categoria }) };
   if (categoria) console.warn('[soporte-ia]', datos);

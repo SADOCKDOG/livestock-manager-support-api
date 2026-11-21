@@ -87,6 +87,7 @@ async function escenario(t: TestContext, opciones: {
   const pendientes: Promise<unknown>[] = [];
   let fallosAnalisis = opciones.fallosAnalisis ?? 0;
   let confirmacionRechazada = false;
+  let issuesCreados = 0;
   const kv = {
     async get(clave: string | string[], tipo?: string) {
       function leer(id: string) {
@@ -95,6 +96,16 @@ async function escenario(t: TestContext, opciones: {
         return tipo === 'json' ? JSON.parse(valor) : valor;
       }
       return Array.isArray(clave) ? new Map(clave.map(id => [id, leer(id)])) : leer(clave);
+    },
+    async list({ prefix = '', limit = 1_000, cursor }: { prefix?: string; limit?: number; cursor?: string } = {}) {
+      const coincidencias = [...valores.keys()].filter(clave => clave.startsWith(prefix)).sort();
+      const inicio = Number(cursor ?? 0);
+      const fin = inicio + limit;
+      return {
+        keys: coincidencias.slice(inicio, fin).map(name => ({ name })),
+        list_complete: fin >= coincidencias.length,
+        cursor: String(fin),
+      };
     },
     async put(clave: string, valor: string) {
       const esAnalisis = clave.startsWith('analisis:') || clave.startsWith('analisis-reserva:') || (clave.startsWith('ticket:') &&
@@ -108,7 +119,7 @@ async function escenario(t: TestContext, opciones: {
       }
       if (!confirmacionRechazada && (
         (opciones.fallarConfirmacion === 'contador' && clave.startsWith('ratelimit:')) ||
-        (opciones.fallarConfirmacion === 'indice' && clave.startsWith('tickets-usuario:'))
+        (opciones.fallarConfirmacion === 'indice' && /^tickets?-usuario:/.test(clave))
       )) {
         confirmacionRechazada = true;
         throw new Error('KV PUT failed: 503 Service unavailable');
@@ -148,12 +159,12 @@ async function escenario(t: TestContext, opciones: {
     }
     if (ruta === '/repos/pruebas/soporte/issues') {
       if (opciones.rechazarIssue) return new Response(`${detallePrivado} ${credencialPrivada}`, { status: 502 });
-      return Response.json({ number: 123 }, { status: 201 });
+      return Response.json({ number: 123 + issuesCreados++ }, { status: 201 });
     }
     if (opciones.rechazarComentario && ruta.endsWith('/comments')) {
       return new Response(`${detallePrivado} ${credencialPrivada}`, { status: 502 });
     }
-    if (ruta.startsWith('/repos/pruebas/soporte/issues/123/')) return new Response(null, { status: 204 });
+    if (/^\/repos\/pruebas\/soporte\/issues\/\d+\//.test(ruta)) return new Response(null, { status: 204 });
     throw new Error('Petición inesperada en la prueba local');
   });
   t.after(async () => { await Promise.all(pendientes); });
@@ -828,7 +839,9 @@ for (const indice of ['issue', 'tickets-usuario'] as const) {
     const guardar = kv.put;
     let indiceBloqueado = true;
     t.mock.method(kv, 'put', async (clave: string, valor: string) => {
-      if (indiceBloqueado && clave.startsWith(`${indice}:`)) throw new Error('KV PUT failed: 503');
+      const esIndice = clave.startsWith(`${indice}:`) ||
+        (indice === 'tickets-usuario' && clave.startsWith('ticket-usuario:'));
+      if (indiceBloqueado && esIndice) throw new Error('KV PUT failed: 503');
       return guardar(clave, valor);
     });
     const confirmacion = await solicitar('/tickets/confirm', { ticket_id: id });
@@ -866,6 +879,129 @@ test('la primera escritura transitoria de la ficha conserva un solo issue creado
     return guardar(clave, valor);
   });
   assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  assert.equal((await detalle(id)).analisis_estado, 'completado');
+  assert.equal(github.mock.calls.filter(({ arguments: [url] }) => String(url).endsWith('/issues')).length, 1);
+  logs.verificarPrivacidad();
+});
+
+test('la etiqueta humana analizada se aplica cuando el resultado antes invisible se propaga', async (t) => {
+  const { crearBorrador, solicitar, detalle, enviarEventoGitHub, kv, pendientes } = await escenario(t);
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  assert.equal((await detalle(id)).estado, 'analizada');
+
+  const etiquetar = (estado: string) => enviarEventoGitHub('issues', {
+    action: 'labeled',
+    issue: { number: 123, state: 'open', labels: [{ name: `estado:${estado}` }] },
+    label: { name: `estado:${estado}` },
+    sender: { type: 'User' },
+  });
+  assert.equal((await etiquetar('enviada')).status, 200);
+  assert.equal((await detalle(id)).estado, 'enviada');
+
+  const leer = kv.get;
+  let resultadoInvisible = true;
+  t.mock.method(kv, 'get', async (clave: string | string[], tipo?: string) => (
+    resultadoInvisible && clave === `analisis:${id}` ? null : leer(clave, tipo)
+  ));
+  assert.equal((await etiquetar('analizada')).status, 200);
+  assert.equal((await detalle(id)).estado, 'enviada');
+  resultadoInvisible = false;
+  const ticket = await detalle(id);
+  assert.equal(ticket.estado, 'analizada');
+  assert.equal(ticket.analisis_estado, 'completado');
+  assert.equal(ticket.respuestas?.length, 1);
+});
+
+test('una etiqueta humana analizada tardía no deshace revisión, curso ni resolución', async (t) => {
+  const { crearBorrador, solicitar, detalle, enviarEventoGitHub, pendientes } = await escenario(t);
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+
+  for (const estado of ['revision', 'curso', 'resuelta']) {
+    assert.equal((await enviarEventoGitHub('issues', {
+      action: 'labeled',
+      issue: { number: 123, state: 'open', labels: [{ name: `estado:${estado}` }] },
+      label: { name: `estado:${estado}` },
+      sender: { type: 'User' },
+    })).status, 200);
+    const actual = await detalle(id);
+    assert.equal(actual.estado, estado);
+    assert.equal((await enviarEventoGitHub('issues', {
+      action: 'labeled',
+      issue: { number: 123, state: 'open', labels: [{ name: 'estado:analizada' }] },
+      label: { name: 'estado:analizada' },
+      sender: { type: 'User' },
+    })).status, 200);
+    const posterior = await detalle(id);
+    assert.equal(posterior.estado, estado);
+    assert.equal(posterior.cerrada_at, actual.cerrada_at);
+    assert.equal(posterior.respuestas?.length, 1);
+  }
+});
+
+test('dos confirmaciones simultáneas conservan los dos tickets y las entradas del índice legado', async (t) => {
+  const { crearBorrador, solicitar, kv, pendientes } = await escenario(t);
+  const legada = {
+    ...registroLegado('legado'),
+    created_at: new Date(Date.now() - 60_000).toISOString(),
+  };
+  const indiceLegado = `tickets-usuario:${userId}`;
+  await kv.put(`ticket:${legada.ticket_id}`, JSON.stringify(legada));
+  await kv.put(indiceLegado, JSON.stringify([legada.ticket_id]));
+  const ids = [await crearBorrador(), await crearBorrador()];
+
+  // Fuerza que dos lecturas del índice antiguo vean la misma instantánea.
+  const releer = kv.get;
+  const ambasLecturas = Promise.withResolvers<void>();
+  t.after(() => ambasLecturas.resolve());
+  let confirmando = true;
+  let lecturas = 0;
+  t.mock.method(kv, 'get', async (clave: string | string[], tipo?: string) => {
+    const valor = await releer(clave, tipo);
+    if (confirmando && clave === indiceLegado && tipo === 'json') {
+      if (++lecturas === 2) ambasLecturas.resolve();
+      await ambasLecturas.promise;
+    }
+    return valor;
+  });
+  const confirmaciones = await Promise.all(ids.map(ticket_id => solicitar('/tickets/confirm', { ticket_id })));
+  confirmando = false;
+  assert.deepEqual(confirmaciones.map(respuesta => respuesta.status), [200, 200]);
+  await Promise.all(pendientes);
+  const respuesta = await solicitar('/tickets');
+  assert.equal(respuesta.status, 200);
+  const { tickets } = await respuesta.json();
+  assert.deepEqual(tickets.map((ticket: Ticket) => ticket.ticket_id).sort(), [...ids, legada.ticket_id].sort());
+  assert.equal(tickets.at(-1).ticket_id, legada.ticket_id);
+
+  // Una entrada existente en las dos versiones del índice se muestra una vez.
+  await kv.put(indiceLegado, JSON.stringify([...ids.slice(0, 1), legada.ticket_id]));
+  const listar = kv.list;
+  t.mock.method(kv, 'list', (opciones: Parameters<typeof listar>[0]) => listar({ ...opciones, limit: 1 }));
+  const listadoMigrado = await (await solicitar('/tickets')).json();
+  assert.equal(listadoMigrado.tickets.length, 3);
+});
+
+test('el reintento recupera el issue si se guardó la confirmación y no la ficha', async (t) => {
+  const logs = capturarLogs(t);
+  const { crearBorrador, solicitar, detalle, pendientes, github, kv } = await escenario(t);
+  const id = await crearBorrador();
+  const guardar = kv.put;
+  let fichaBloqueada = true;
+  t.mock.method(kv, 'put', async (clave: string, valor: string) => {
+    if (clave === `ticket:${id}` && fichaBloqueada) throw new Error('KV PUT failed: 503');
+    return guardar(clave, valor);
+  });
+  const titulo = 'Edición confirmada al crear el issue';
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id, titulo })).status, 503);
+  fichaBloqueada = false;
+  const reintento = await solicitar('/tickets/confirm', { ticket_id: id, titulo: 'Otra edición posterior' });
+  assert.equal(reintento.status, 200);
+  assert.equal((await reintento.json()).titulo, titulo);
   await Promise.all(pendientes);
   assert.equal((await detalle(id)).analisis_estado, 'completado');
   assert.equal(github.mock.calls.filter(({ arguments: [url] }) => String(url).endsWith('/issues')).length, 1);

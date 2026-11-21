@@ -33,8 +33,10 @@ interface Usuario {
 | `ticket:<ticket_id>` | `Ticket` (JSON) | — | Ficha base con estado y mensajes del equipo y del usuario |
 | `analisis:<ticket_id>` | `ResultadoAnalisis` (JSON) | — | Resultado final y primera respuesta automática |
 | `analisis-reserva:<ticket_id>` | `ResultadoAnalisis` (JSON) | — | Acuse persistente y `fallido` cuando falta el resultado principal |
+| `confirmacion:<ticket_id>` | `ConfirmacionPendiente` (JSON) | 86400 s (24 h) | Ficha y contexto confirmados si GitHub ya abrió el issue y falló la escritura de la ficha |
 | `issue:<numero>` | `ticket_id` (texto) | — | Mapeo número de issue GitHub → ticket (para el webhook) |
-| `tickets-usuario:<user_id>` | `string[]` (JSON) | — | Lista de ticket_id del usuario, más reciente primero (máx. 200) |
+| `ticket-usuario:<user_id_codificado>:<orden>:<ticket_id>` | `ticket_id` (texto) | — | Entrada de historial independiente, orden lexicográfico de más reciente a más antigua |
+| `tickets-usuario:<user_id>` | `string[]` (JSON) | — | Índice legado por usuario, de solo lectura |
 | `borrador:<ticket_id>` | `BorradorTicket + user_id` (JSON) | 1800 s (30 min) | Borrador pre-confirmación con el reporte original |
 | `reabiertas:<ticket_id>` | `number` (texto) | — | Cuántas veces el usuario ha reabierto desde `resuelta` |
 
@@ -86,12 +88,16 @@ Así, los webhooks pueden modificar la ficha sin sobrescribir la primera
 respuesta. Una respuesta útil muestra `completado` y `analizada` si el ticket
 sigue en su estado inicial. La ficha base guarda `enviada_manual: true` si un
 mantenedor elige expresamente volver a `enviada`. El equipo puede volver a
-`analizada` mediante la etiqueta explícita si existe un análisis completado.
+`analizada` mediante una etiqueta explícita. El Worker retira
+`enviada_manual` al recibirla y proyecta `analizada` cuando el resultado
+completado es visible. La etiqueta respeta los estados que ya avanzaron a
+`revision`, `curso` o `resuelta`.
 
 El resultado `fallido` conserva el estado del ticket y aporta un acuse. Si
 las tres escrituras del resultado fallan, el Worker intenta dejar ese acuse en
-`analisis-reserva:<ticket_id>`. Si tras dos minutos ambas claves siguen
-ausentes, la API intenta guardar la reserva con fecha del vencimiento. Si
+`analisis-reserva:<ticket_id>`. Si dos minutos después de `analisis_desde`
+(o `created_at` en fichas sin ese campo) ambas claves siguen ausentes, la API
+intenta guardar la reserva con fecha del vencimiento. Si
 falla una lectura o la escritura de esa reserva, devuelve HTTP 503. Un
 resultado principal que se haga visible después prevalece sobre la reserva,
 y solo se muestra la respuesta del resultado vigente.
@@ -100,6 +106,20 @@ La compatibilidad es aditiva. Las fichas antiguas con análisis terminal ya
 incluido se leen de la propia ficha, y la ausencia de `analisis_estado` sigue
 devolviendo `null`. Las fichas con análisis pendiente y las claves creadas en
 la ronda anterior se leen sin migración previa.
+
+Para el historial, el Worker lista por prefijo las claves nuevas y combina
+sus identificadores con los de la lista heredada. Ordena la unión por fecha
+de creación y elimina duplicados. El campo `orden` de la clave usa la marca
+temporal invertida, de 16 cifras, para que KV entregue primero las altas
+recientes. No se necesita migrar el índice legado para actualizar el Worker.
+Una vuelta a una versión que solo lee el índice legado requiere reconstruir
+la lista antigua a partir de las entradas individuales que se hayan creado.
+
+El comprobante de confirmación guarda `{ ticket, contexto }` con el número
+de issue ya asignado. Solo lo usa un reintento del propietario cuando la ficha
+principal no es visible. El comprobante conserva la fecha de creación y las
+ediciones confirmadas. La ventana de análisis empieza al escribir la ficha
+recuperada.
 
 ### Tipo `BorradorTicket`
 
@@ -143,7 +163,7 @@ activos pueden confirmarse durante su TTL y el servidor recupera su texto plano.
 3. **Al cambiar el correo de un usuario, se retira el índice anterior** (`retirarIndiceEmail`). Solo si el índice apunta todavía a ese `user_id`.
 4. **El contador de reabiertas vive en clave aparte**, no dentro del ticket. El webhook guarda una copia a veces vieja del ticket; si el contador estuviera dentro, lo devolvería atrás.
 5. **KV no tiene escrituras condicionales y sus lecturas van con retraso.** `aplicarEventoDeIssue` lee, modifica y guarda sobre una foto que puede ser vieja; si guarda igual, machaca lo escrito entre medias.
-6. **`tickets-usuario:<user_id>` se corta a 200 entradas.** Los tickets más antiguos dejan de listarse.
+6. **Cada nueva entrada del historial usa su propia clave.** Dos altas pueden escribirse a la vez sin reescribir el índice legado. El listado entrega por defecto los 50 tickets más recientes.
 7. **Las respuestas de un ticket se cortan a 50.** Un hilo eterno no aporta nada al usuario y engorda cada lectura del listado.
 
 ## Ejemplos de contenido
@@ -189,8 +209,11 @@ a1b2c3d4
 // instalacion:<id>   (texto plano)
 a1b2c3d4
 
-// tickets-usuario:<user_id>   (JSON)
+// tickets-usuario:<user_id>   (JSON, legado)
 ["tic-550e8400...", "tic-11111111..."]
+
+// ticket-usuario:<user_id_codificado>:<orden>:tic-550e8400... (texto)
+tic-550e8400...
 
 // borrador:<ticket_id>   (JSON)
 { "ticket_id": "...", "user_id": "a1b2c3d4", "titulo": "...", "descripcion": "...", "descripcion_original": "...", "pasos_reproduccion": [], "severidad": "media", "formato_texto": "plano" }

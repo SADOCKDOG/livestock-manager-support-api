@@ -11,7 +11,7 @@
  * propio usuario que reporta, no el mantenedor. El mantenedor no aprueba nada.
  */
 
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import {
   estructurarReporte,
   redactarRespuestaInicial,
@@ -30,7 +30,7 @@ import {
   comentarioDelUsuario,
   comentarioPrimeraRespuesta,
 } from '../utils/agente';
-import { Almacen } from '../services/storage';
+import { Almacen, type ConfirmacionPendiente } from '../services/storage';
 import { requiereLicencia, requiereSesion } from '../middleware/auth';
 import { limitarTickets, respuestaLimiteTickets } from '../middleware/rateLimit';
 import {
@@ -294,6 +294,42 @@ async function asegurarSeguimiento(almacen: Almacen, ticket: Ticket): Promise<bo
   return true;
 }
 
+async function registrarConfirmacion(
+  c: Context<{ Bindings: Env; Variables: Variables }>,
+  almacen: Almacen,
+  confirmacion: ConfirmacionPendiente,
+): Promise<Response> {
+  const { ticket, contexto } = confirmacion;
+  const id = ticket.ticket_id;
+  try {
+    await almacen.guardarTicket(ticket);
+  } catch {
+    registrarResultadoIA(id, 'confirmacion', 'fallido', 'persistencia');
+    await almacen.guardarConfirmacionPendiente(confirmacion).catch(() => {
+      registrarResultadoIA(id, 'confirmacion', 'fallido', 'comprobante');
+    });
+    return c.json({ error: 'No se ha podido guardar la confirmación de la incidencia.' }, 503);
+  }
+
+  const borrador: BorradorTicket = {
+    ticket_id: id,
+    titulo: ticket.titulo,
+    descripcion: ticket.descripcion,
+    pasos_reproduccion: ticket.pasos_reproduccion,
+    severidad: ticket.severidad,
+  };
+  c.executionCtx.waitUntil(agenteResponde(c.env, ticket.github_issue_number, borrador, contexto));
+
+  const [seguimientoDisponible] = await Promise.all([
+    asegurarSeguimiento(almacen, ticket),
+    almacen.incrementarContadorDelDia(ticket.user_id).catch(() => {
+      registrarResultadoIA(id, 'confirmacion', 'fallido', 'cuota');
+    }),
+  ]);
+  if (!seguimientoDisponible) return c.json(CONFIRMACION_PENDIENTE, 503);
+  return c.json(resumenConfirmacion(ticket));
+}
+
 /**
  * Paso 2: confirmar. Aqui si se crea el issue. Se aceptan las ediciones que el
  * usuario haya hecho sobre el borrador, limpiandolas de nuevo.
@@ -313,6 +349,13 @@ rutas.post('/confirm', requiereSesion, requiereLicencia, async (c) => {
     if (confirmado.user_id !== usuario.user_id) return c.json({ error: 'Ese borrador no es tuyo' }, 403);
     if (!await asegurarSeguimiento(almacen, confirmado)) return c.json(CONFIRMACION_PENDIENTE, 503);
     return c.json(resumenConfirmacion(confirmado));
+  }
+
+  const pendiente = await almacen.obtenerConfirmacionPendiente(ticketId).catch(() => undefined);
+  if (pendiente === undefined) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
+  if (pendiente) {
+    if (pendiente.ticket.user_id !== usuario.user_id) return c.json({ error: 'Ese borrador no es tuyo' }, 403);
+    return registrarConfirmacion(c, almacen, pendiente);
   }
 
   const limite = await respuestaLimiteTickets(c, usuario.user_id);
@@ -377,7 +420,7 @@ rutas.post('/confirm', requiereSesion, requiereLicencia, async (c) => {
   }
 
   const ahora = new Date().toISOString();
-  const ticket: Ticket = {
+  const ticket: ConfirmacionPendiente['ticket'] = {
     ticket_id: ticketId,
     github_issue_number: numeroIssue,
     user_id: usuario.user_id,
@@ -393,26 +436,7 @@ rutas.post('/confirm', requiereSesion, requiereLicencia, async (c) => {
     updated_at: ahora,
   };
 
-  try {
-    await almacen.guardarTicket(ticket);
-  } catch {
-    registrarResultadoIA(ticketId, 'confirmacion', 'fallido', 'persistencia');
-    return c.json({ error: 'No se ha podido guardar la confirmación de la incidencia.' }, 503);
-  }
-
-  c.executionCtx.waitUntil(
-    agenteResponde(c.env, numeroIssue, { ...borrador, titulo, descripcion, pasos_reproduccion: pasos }, contexto),
-  );
-
-  const [seguimientoDisponible] = await Promise.all([
-    asegurarSeguimiento(almacen, ticket),
-    almacen.incrementarContadorDelDia(usuario.user_id).catch(() => {
-      registrarResultadoIA(ticketId, 'confirmacion', 'fallido', 'cuota');
-    }),
-  ]);
-
-  if (!seguimientoDisponible) return c.json(CONFIRMACION_PENDIENTE, 503);
-  return c.json(resumenConfirmacion(ticket));
+  return registrarConfirmacion(c, almacen, { ticket, contexto });
 });
 
 /** Listado de incidencias propias. No exige licencia: el historial sigue visible. */

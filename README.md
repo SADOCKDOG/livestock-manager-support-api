@@ -399,10 +399,11 @@ real solo es posible en el MSIX firmado; para probar el resto en local,
 | `curso` | Un mantenedor | Confirmada como fallo, se trabaja en ella |
 | `resuelta` | Un mantenedor | El equipo la da por resuelta — **propuesta, no cierre** |
 
-Los estados tienen rango (`RANGO_ESTADO` en `src/types.ts`). Los eventos de
-GitHub no llegan ordenados, así que el estado automático `analizada` nunca
-puede hacer retroceder una incidencia que un mantenedor ya movió. Lo que decide
-una persona manda siempre, incluso hacia atrás.
+Los eventos de GitHub pueden llegar fuera de orden. Una etiqueta
+`estado:analizada` conserva los estados `revision`, `curso` y `resuelta` ya
+registrados. Si el equipo había devuelto el ticket a `enviada` y vuelve a
+etiquetarlo como `analizada`, el historial refleja esa decisión cuando se
+hace visible el análisis completado.
 
 ### El agente
 
@@ -432,7 +433,13 @@ asegurado los índices de historial y webhook. Si falla el indexado, devuelve
 HTTP 503 con `CONFIRMACION_PENDIENTE` y conserva el borrador. Repetir la
 confirmación con el mismo identificador y usuario repara los índices de la
 ficha ya visible en KV sin crear otro issue. El análisis se inicia al persistir
-la ficha.
+la ficha. Si GitHub confirma la creación del issue y se agotan las escrituras
+de la ficha, el Worker intenta dejar un comprobante durante 24 horas. Un
+reintento con ese comprobante recupera el mismo issue y la edición ya enviada.
+
+Cada ticket tiene su propia clave de índice de historial. El listado combina
+esas claves con el índice heredado por usuario, ordena por fecha y presenta
+una sola entrada por ticket.
 
 ### Marcadores
 
