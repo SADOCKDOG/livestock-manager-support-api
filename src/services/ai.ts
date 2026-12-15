@@ -18,13 +18,9 @@ import { esSeveridad, type BorradorTicket, type ContextoApp } from '../types.ts'
 import { limpiarTexto, normalizarPasos, normalizarTexto, normalizarTitulo, LIMITES } from '../utils/sanitize.ts';
 import { recuperarConocimiento } from './conocimiento.ts';
 
-// Modelo de Workers AI. Nemotron 3 Super (MoE) es el que mejor sigue las
-// instrucciones y la base de conocimiento recuperada: con llama-3.3-70b la IA
-// devolvía consejos genéricos que ignoraban un hecho explícito del manual (los
-// historiales de Windows y Android son separados). Es modelo con "reasoning",
-// así que el JSON se extrae igual con extraerJSON() y la latencia es mayor.
-// Los de 8b se inventan campos con frecuencia y acaban en el borrador de reserva.
-const MODELO = '@cf/nvidia/nemotron-3-120b-a12b';
+// Modelo de Workers AI usado para estructurar el borrador y redactar la
+// primera respuesta. La extracción y validación JSON se mantienen en el Worker.
+const MODELO = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
 const MAX_INTENTOS = 2;
 // Dos intentos dejan margen para persistir la primera respuesta en waitUntil.
 const TIMEOUT_INFERENCIA_MS = 10_000;
@@ -142,7 +138,6 @@ async function llamarProveedor(
   try {
     datos = await ai.run(MODELO, {
       max_tokens: 2048,
-      chat_template_kwargs: { enable_thinking: false },
       messages: [
         { role: 'system', content: instrucciones },
         { role: 'user', content: mensaje },

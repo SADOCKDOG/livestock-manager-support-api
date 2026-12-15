@@ -11,6 +11,8 @@
 
 import { Hono } from 'hono';
 import { Almacen } from '../services/storage';
+import { coordinar, type ContextoCoordinado } from '../services/coordinacion-ticket';
+import { numeroGitHubValido } from '../services/github';
 import { esDelAgente, esPrimeraRespuesta, textoSinMarcador } from '../utils/agente';
 import { firmaWebhookValida } from '../utils/verifyWebhookSignature';
 import type { EstadoTicket, Env, RespuestaTicket, Variables } from '../types';
@@ -28,12 +30,14 @@ const ETIQUETA_A_ESTADO: Record<string, EstadoTicket> = {
 
 /** Lo que se lee de un comentario. El resto del payload no interesa. */
 interface Comentario {
+  id?: number;
   body?: string;
   created_at?: string;
   user?: { login?: string; type?: string };
 }
 
 interface PayloadIssue {
+  repository?: { full_name?: string };
   action?: string;
   issue?: {
     number?: number;
@@ -178,8 +182,10 @@ rutas.post('/github', async (c) => {
     return c.json({ error: 'Payload no valido' }, 400);
   }
 
+  const repo = `${c.env.GITHUB_REPO_OWNER}/${c.env.GITHUB_REPO_NAME}`;
+  if (payload?.repository?.full_name !== repo) return c.json({ ok: true, ignorado: 'repo distinto' });
   const numero = payload.issue?.number;
-  if (typeof numero !== 'number') return c.json({ ok: true, ignorado: 'sin numero' });
+  if (!numeroGitHubValido(numero)) return c.json({ ok: true, ignorado: 'sin numero' });
 
   if (evento === 'issues' && payload.action === 'opened') {
     return c.json({ ok: true, ignorado: 'estado inicial registrado al confirmar' });
@@ -205,26 +211,55 @@ rutas.post('/github', async (c) => {
   const fecha = Date.parse(fechaComentario ?? fechaCierre ?? payload.issue?.updated_at ?? '');
   const cierre = Date.parse(fechaCierre ?? '');
 
+  const comentarioId = payload.comment?.id;
+  if (respuesta && !numeroGitHubValido(comentarioId)) {
+    return c.json({ ok: true, ignorado: 'comentario sin identificador' });
+  }
   const almacen = new Almacen(c.env.TICKETS_KV);
-  const ticket = await almacen.aplicarEventoDeIssue(numero, {
-    estado: estado ?? undefined,
-    fechaEstado: Number.isFinite(fecha) ? fecha : undefined,
-    fechaCierre: Number.isFinite(cierre) ? cierre : undefined,
-    entrega: /^[0-9a-f-]{36}$/i.test(entrega) ? entrega.toLowerCase() : '',
-    analizadaExplicita: estadoDeEtiqueta === 'analizada' && payload.sender?.type === 'User',
-    respuesta: respuesta ?? undefined,
-  }).catch(() => undefined);
-  if (ticket === undefined) return c.json({ error: 'El seguimiento no está disponible temporalmente.' }, 503);
-
-  // Un issue creado a mano en el repo no tiene ticket asociado: no es un error.
-  if (!ticket) return c.json({ ok: true, ignorado: 'issue sin ticket' });
-
-  return c.json({
-    ok: true,
-    ticket_id: ticket.ticket_id,
-    estado: ticket.estado,
-    respuestas: (ticket.respuestas ?? []).length,
-  });
+  const id = await almacen.obtenerIdPorIssue(numero).catch(() => undefined);
+  if (id === undefined) return c.json({ error: 'El seguimiento no está disponible temporalmente.' }, 503);
+  if (!id) return c.json({ ok: true, ignorado: 'issue sin ticket' });
+  return coordinar(c.env, id, 'evento', { cuerpo: {
+    numero, reapertura: evento === 'issues' && payload.action === 'reopened' ? fecha : undefined,
+    cambios: {
+      estado: estado ?? undefined,
+      fechaEstado: Number.isFinite(fecha) ? fecha : undefined,
+      fechaCierre: Number.isFinite(cierre) ? cierre : undefined,
+      entrega: /^[0-9a-f-]{36}$/i.test(entrega) ? entrega.toLowerCase() : '',
+      analizadaExplicita: estadoDeEtiqueta === 'analizada' && payload.sender?.type === 'User',
+      respuesta: respuesta ? { ...respuesta, github_comment_id: comentarioId } : undefined,
+    },
+  } });
 });
+
+export async function aplicarEventoCoordinado(c: ContextoCoordinado) {
+  const { id, cuerpo: { numero, cambios, reapertura } } = c.get('operacion');
+  const coord = c.get('coord');
+  const almacen = new Almacen(c.env.TICKETS_KV);
+  const base = await almacen.obtenerTicketBase(id);
+  if (!base || base.github_issue_number !== numero) return c.json({ ok: true, ignorado: 'issue sin ticket' });
+
+  const comentario: number | undefined = cambios.respuesta?.github_comment_id;
+  let marca: string | undefined;
+  if (comentario !== undefined) {
+    const recibo = await coord.estadoComentario(comentario);
+    if (recibo === 'aplicado') return c.json({ ok: true, ignorado: 'comentario duplicado' });
+    if (!await coord.fichaActual(base)) return c.json({ error: 'La ficha todavía no está actualizada.' }, 503);
+    if (base.respuestas?.some(r => r.github_comment_id === comentario)) {
+      await coord.terminarComentario(comentario);
+      return c.json({ ok: true, ignorado: 'comentario duplicado' });
+    }
+    if (recibo === 'pendiente') return c.json({ error: 'No se pudo comprobar la escritura del comentario.' }, 503);
+    marca = await coord.reservarComentario(comentario);
+  } else if (await coord.entregaAplicada(cambios.entrega)) {
+    return c.json({ ok: true, ignorado: 'entrega duplicada' });
+  }
+
+  const ticket = await almacen.aplicarEventoDeIssue(numero, cambios, base, marca);
+  if (!ticket) return c.json({ ok: true, ignorado: 'issue sin ticket' });
+  if (comentario !== undefined) await coord.terminarComentario(comentario);
+  else await coord.terminarEntrega(cambios.entrega, reapertura);
+  return c.json({ ok: true, ticket_id: ticket.ticket_id, estado: ticket.estado, respuestas: (ticket.respuestas ?? []).length });
+}
 
 export default rutas;

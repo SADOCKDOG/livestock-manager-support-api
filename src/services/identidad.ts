@@ -14,7 +14,7 @@
  * lleva al usuario vacio otra vez. Paso en produccion el 2026-09-03.
  */
 
-import type { Usuario } from '../types';
+import type { Plataforma, Usuario } from '../types';
 
 /** Lo unico que hace falta del almacen; asi esto se puede probar sin KV. */
 export interface LecturaIdentidad {
@@ -41,6 +41,7 @@ export interface OpcionesIdentidad {
   /** Hash del purchase_token recien verificado. */
   userIdDelToken: string;
   purchaseToken: string;
+  plataforma: Plataforma;
   /** Id de instalacion que manda la app, o '' si no lo manda. */
   instalacion: string;
   /**
@@ -53,7 +54,7 @@ export interface OpcionesIdentidad {
 }
 
 export async function resolverIdentidad(opciones: OpcionesIdentidad): Promise<Resolucion> {
-  const { lectura, userIdDelToken, purchaseToken, instalacion, comprobarLicencia } = opciones;
+  const { lectura, userIdDelToken, purchaseToken, plataforma, instalacion, comprobarLicencia } = opciones;
   const existente = await lectura.obtenerUsuario(userIdDelToken);
 
   if (!instalacion) {
@@ -86,6 +87,10 @@ export async function resolverIdentidad(opciones: OpcionesIdentidad): Promise<Re
   const anterior = await lectura.obtenerUsuario(enlazado);
   if (!anterior) {
     return { userId: userIdDelToken, existente: null, vincularInstalacion: true, motivo: 'anterior-desaparecido' };
+  }
+
+  if (anterior.plataforma !== plataforma) {
+    return { userId: userIdDelToken, existente: null, vincularInstalacion: false, motivo: 'plataforma-distinta' };
   }
 
   const tokenViejo = anterior.purchase_token;

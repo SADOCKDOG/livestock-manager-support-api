@@ -1,0 +1,13 @@
+{
+  "name": "livestock-support-qa-github-receiver",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "test:unit": "node --test test/index.test.ts",
+    "test:miniflare": "node --test test/miniflare.test.ts",
+    "typecheck": "node ../../node_modules/typescript/bin/tsc --noEmit -p tsconfig.json",
+    "types": "node ../../node_modules/wrangler/bin/wrangler.js types --config wrangler.jsonc",
+    "deploy:dry-run": "node ../../node_modules/wrangler/bin/wrangler.js deploy --dry-run --config wrangler.jsonc"
+  }
+}

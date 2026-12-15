@@ -30,12 +30,57 @@ const hooks = registerHooks({
   },
 });
 const { default: rutas } = await import('../src/routes/tickets.ts');
+const { default: rutasAuth } = await import('../src/routes/auth.ts');
 const { default: webhooks } = await import('../src/routes/webhooks.ts');
+const { Almacen } = await import('../src/services/storage.ts');
+const { CoordinacionTicket } = await import('../src/services/coordinacion-ticket.ts');
+const { default: worker } = await import('../src/index.ts');
 hooks.deregister();
 
 const app = new Hono<{ Bindings: Env }>();
+app.route('/auth', rutasAuth);
 app.route('/tickets', rutas);
 app.route('/webhooks', webhooks);
+
+test('CORS del Worker: credenciales solo en QA para orígenes permitidos', async (t) => {
+  const origenesWebView = ['https://localhost', 'http://tauri.localhost', 'https://tauri.localhost'];
+  const origenNoAutorizado = 'https://evil.example';
+
+  for (const entorno of ['qa', 'production', undefined]) {
+    for (const ruta of ['/auth/me', '/tickets', '/tickets/ticket-de-prueba']) {
+      for (const origen of [...origenesWebView, origenNoAutorizado]) {
+        await t.test(`${entorno ?? 'sin entorno'} ${ruta} ${origen}`, async () => {
+          const env = entorno === undefined ? undefined : { ENTORNO: entorno };
+          const permitido = origen !== origenNoAutorizado;
+          const credenciales = entorno === 'qa' && permitido;
+          const respuesta = await worker.request(ruta, { headers: { Origin: origen } }, env);
+          assert.equal(respuesta.status, 401, 'CORS no sustituye la sesión de la aplicación');
+
+          const preflight = await worker.request(ruta, {
+            method: 'OPTIONS',
+            headers: {
+              Origin: origen,
+              'Access-Control-Request-Method': 'POST',
+              'Access-Control-Request-Headers': 'authorization, content-type',
+            },
+          }, env);
+          assert.equal(preflight.status, 204);
+
+          for (const [tipo, res] of [['GET', respuesta], ['OPTIONS', preflight]] as const) {
+            assert.equal(res.headers.get('Access-Control-Allow-Origin'), permitido ? origen : null, tipo);
+            assert.equal(res.headers.get('Access-Control-Allow-Credentials'), credenciales ? 'true' : null, tipo);
+          }
+          if (credenciales) {
+            assert.deepEqual(preflight.headers.get('Access-Control-Allow-Methods')?.split(',').sort(),
+              ['GET', 'OPTIONS', 'POST']);
+            assert.deepEqual(preflight.headers.get('Access-Control-Allow-Headers')?.toLowerCase().split(',').sort(),
+              ['authorization', 'content-type']);
+          }
+        });
+      }
+    }
+  }
+});
 
 const userId = 'usuario-de-prueba';
 const secreto = 'secreto-para-pruebas-locales';
@@ -84,6 +129,8 @@ async function escenario(t: TestContext, opciones: {
   antesDeGuardarAnalisis?: () => Promise<void>;
 } = {}) {
   const valores = new Map<string, string>();
+  const expiraciones = new Map<string, number>();
+  const ttlEscrituras = new Map<string, number[]>();
   const pendientes: Promise<unknown>[] = [];
   let fallosAnalisis = opciones.fallosAnalisis ?? 0;
   let confirmacionRechazada = false;
@@ -107,7 +154,7 @@ async function escenario(t: TestContext, opciones: {
         cursor: String(fin),
       };
     },
-    async put(clave: string, valor: string) {
+    async put(clave: string, valor: string, opcionesPut?: { expirationTtl?: number }) {
       const esAnalisis = clave.startsWith('analisis:') || clave.startsWith('analisis-reserva:') || (clave.startsWith('ticket:') &&
         ['completado', 'fallido'].includes(JSON.parse(valor).analisis_estado));
       if (esAnalisis) {
@@ -125,6 +172,10 @@ async function escenario(t: TestContext, opciones: {
         throw new Error('KV PUT failed: 503 Service unavailable');
       }
       valores.set(clave, valor);
+      if (opcionesPut?.expirationTtl !== undefined) {
+        expiraciones.set(clave, opcionesPut.expirationTtl);
+        ttlEscrituras.set(clave, [...(ttlEscrituras.get(clave) ?? []), opcionesPut.expirationTtl]);
+      }
     },
     async delete(clave: string) {
       if (opciones.fallarConfirmacion === 'borrador' && !confirmacionRechazada && clave.startsWith('borrador:')) {
@@ -132,8 +183,14 @@ async function escenario(t: TestContext, opciones: {
         throw new Error('KV DELETE failed: 503 Service unavailable');
       }
       valores.delete(clave);
+      expiraciones.delete(clave);
     },
   };
+
+  function expirar(clave: string) {
+    valores.delete(clave);
+    expiraciones.delete(clave);
+  }
   await kv.put(`usuario:${userId}`, JSON.stringify({
     user_id: userId,
     email: 'pruebas@example.test',
@@ -153,7 +210,11 @@ async function escenario(t: TestContext, opciones: {
       : { response: JSON.stringify(datosRespuesta) };
   });
   const github = t.mock.method(globalThis, 'fetch', async (entrada) => {
-    const ruta = new URL(String(entrada)).pathname;
+    const url = new URL(String(entrada));
+    if (url.hostname === 'login.microsoftonline.com') {
+      return Response.json({ access_token: 'token-de-entra-sintetico', expires_in: 3600 });
+    }
+    const ruta = url.pathname;
     if (ruta === '/app/installations/1/access_tokens') {
       return Response.json({ token: 'token-de-prueba', expires_at: '2099-01-01T00:00:00Z' });
     }
@@ -173,6 +234,10 @@ async function escenario(t: TestContext, opciones: {
     TICKETS_KV: kv as unknown as Env['TICKETS_KV'],
     AI: { run: llamarIA } as unknown as Env['AI'],
     MAX_TICKETS_PER_DAY: opciones.maximoTickets ?? '5',
+    MAX_TICKETS_MS_POR_HORA: '1',
+    MS_ENTRA_TENANT_ID: 'tenant-sintetico',
+    MS_ENTRA_CLIENT_ID: 'cliente-sintetico',
+    MS_ENTRA_CLIENT_SECRET: 'secreto-sintetico',
     JWT_SECRET: secreto,
     GITHUB_APP_ID: '1',
     GITHUB_APP_INSTALLATION_ID: '1',
@@ -181,6 +246,32 @@ async function escenario(t: TestContext, opciones: {
     GITHUB_REPO_NAME: 'soporte',
     GITHUB_WEBHOOK_SECRET: secreto,
   } as Env;
+  const instancias = new Map<string, InstanceType<typeof CoordinacionTicket>>();
+  const recibos = new Map<string, Map<string, unknown>>();
+  env.COORDINACION_TICKET = {
+    idFromName: (id: string) => id,
+    get(id: string) {
+      if (!instancias.has(id)) {
+        const datos = recibos.get(id) ?? new Map<string, unknown>();
+        recibos.set(id, datos);
+        instancias.set(id, new CoordinacionTicket({
+          waitUntil: (tarea: Promise<unknown>) => pendientes.push(tarea),
+          storage: {
+            async get(clave: string) { return structuredClone(datos.get(clave)); },
+            async put(clave: string | Record<string, unknown>, valor: unknown) {
+              for (const [k, v] of typeof clave === 'string' ? [[clave, valor] as const] : Object.entries(clave)) {
+                datos.set(k, structuredClone(v));
+              }
+            },
+            async delete(clave: string) { return datos.delete(clave); },
+          } as DurableObjectStorage,
+        }, env));
+      }
+      return { fetch: (url: string, init: RequestInit) => instancias.get(id)!.fetch(new Request(url, init)) };
+    },
+  } as unknown as DurableObjectNamespace;
+  const reiniciarCoordinador = (id: string) => instancias.delete(id);
+  let idComentario = 1000;
   const token = await new SignJWT({ plataforma: 'android' })
     .setProtectedHeader({ alg: 'HS256' })
     .setSubject(userId)
@@ -209,7 +300,10 @@ async function escenario(t: TestContext, opciones: {
   }
 
   async function enviarEventoGitHub(evento: string, datos: Record<string, unknown>, entrega?: string) {
-    const crudo = JSON.stringify(datos);
+    const comentario = datos.comment as Record<string, unknown> | undefined;
+    const crudo = JSON.stringify({ repository: { full_name: 'pruebas/soporte' }, ...datos,
+      ...(comentario && { comment: { id: ++idComentario, ...comentario } }),
+    });
     const clave = await crypto.subtle.importKey(
       'raw', new TextEncoder().encode(secreto), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
     );
@@ -239,10 +333,421 @@ async function escenario(t: TestContext, opciones: {
   }
 
   return {
-    solicitar, kv, valores, llamarIA, github, issueCreado, crearBorrador, detalle, enviarWebhook, enviarEventoGitHub,
-    pendientes,
+    solicitar, kv, valores, expiraciones, ttlEscrituras, expirar, llamarIA, github, issueCreado, crearBorrador, detalle, enviarWebhook, enviarEventoGitHub,
+    pendientes, env, reiniciarCoordinador, recibos,
   };
 }
+
+test('dos confirmaciones del mismo borrador comparten un único POST aunque la primera esté en vuelo', async (t) => {
+  const banco = await escenario(t);
+  const id = await banco.crearBorrador();
+  const llego = Promise.withResolvers<void>();
+  const liberar = Promise.withResolvers<void>();
+  const fetchLocal = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (String(url).endsWith('/issues') && init.method === 'POST') {
+      llego.resolve();
+      await liberar.promise;
+    }
+    return fetchLocal(url, init);
+  });
+  const pedir = () => banco.solicitar('/tickets/confirm', { ticket_id: id, severidad: 'alta' });
+  const primera = pedir();
+  await llego.promise;
+  const segunda = pedir();
+  liberar.resolve();
+  const respuestas = await Promise.all([primera, segunda]);
+  assert.ok(respuestas.every(r => r.status === 200 || r.status === 503));
+  assert.equal(banco.github.mock.calls.filter(({ arguments: [url, init] }) =>
+    String(url).endsWith('/issues') && init?.method === 'POST').length, 1);
+});
+
+test('un resultado incierto del POST no autoriza otro POST', async (t) => {
+  const banco = await escenario(t, { rechazarIssue: true });
+  const id = await banco.crearBorrador();
+  const pedir = () => banco.solicitar('/tickets/confirm', { ticket_id: id });
+  assert.equal((await pedir()).status, 503);
+  assert.equal((await pedir()).status, 503);
+  assert.equal(banco.github.mock.calls.filter(({ arguments: [url, init] }) =>
+    String(url).endsWith('/issues') && init?.method === 'POST').length, 1);
+});
+
+test('un ID de comentario no se agrega otra vez con otro ID de entrega', async (t) => {
+  const banco = await escenario(t);
+  const id = await banco.crearBorrador();
+  assert.equal((await banco.solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  const evento = {
+    action: 'created', issue: { number: 123, state: 'open' },
+    comment: { id: 456, user: { type: 'User' }, body: 'Mensaje humano único.' },
+  };
+  for (const entrega of ['00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002']) {
+    assert.equal((await banco.enviarEventoGitHub('issue_comment', evento, entrega)).status, 200);
+  }
+  const humanas = (await banco.detalle(id)).respuestas?.filter(r => r.autor === 'equipo');
+  assert.equal(humanas?.length, 1);
+  assert.equal(Object.hasOwn(humanas![0], 'github_comment_id'), false);
+});
+
+test('recupera tras reinicio un alta incierta solo con el marcador exacto del repo', async (t) => {
+  const banco = await escenario(t);
+  const id = await banco.crearBorrador();
+  let issue: { number: number; body: string; url: string } | undefined;
+  let coincidencia = false;
+  let posts = 0;
+  const fetchLocal = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const ruta = new URL(url);
+    if (!ruta.pathname.endsWith('/issues')) return fetchLocal(url, init);
+    if (init.method === 'POST') {
+      posts++;
+      issue = { number: 87, body: JSON.parse(String(init.body)).body, url: `${ruta.origin}${ruta.pathname}/87` };
+      throw new Error('Transporte interrumpido después del POST sintético');
+    }
+    return Response.json(coincidencia ? [issue] : [{ ...issue, url: 'https://api.github.com/repos/otro/repo/issues/87' }]);
+  });
+  const pedir = () => banco.solicitar('/tickets/confirm', { ticket_id: id, titulo: 'Edición original' });
+  assert.equal((await pedir()).status, 503);
+  assert.match(issue!.body, new RegExp(`<!-- livestock-ticket:${id} -->$`));
+  banco.reiniciarCoordinador(id);
+  assert.equal((await pedir()).status, 503);
+  coincidencia = true;
+  assert.equal((await pedir()).status, 200);
+  assert.equal(await banco.kv.get('issue:87'), id);
+  assert.equal((await banco.detalle(id)).titulo, 'Edición original');
+  assert.equal(await new Almacen(banco.env.TICKETS_KV).contarTicketsDelDia(userId), 0);
+  assert.equal(posts, 1);
+  assert.ok(!JSON.stringify([...banco.recibos.get(id)!]).includes('Edición original'));
+});
+
+test('un comentario aplicado con PUT incierto se comprueba tras reinicio antes de admitir otra mutación', async (t) => {
+  const banco = await escenario(t);
+  const id = await banco.crearBorrador();
+  assert.equal((await banco.solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(banco.pendientes);
+  const ficha = `ticket:${id}`;
+  const previa = await banco.kv.get(ficha, 'json');
+  const guardar = banco.kv.put;
+  let dudoso = true;
+  t.mock.method(banco.kv, 'put', async (clave: string, valor: string) => {
+    await guardar(clave, valor);
+    if (dudoso && clave === ficha) { dudoso = false; throw new Error('Confirmación de KV interrumpida'); }
+  });
+  const evento = (id: number) => ({ action: 'created', issue: { number: 123, state: 'open' },
+    comment: { id, user: { type: 'User' }, body: `Comentario sintético ${id}` } });
+  assert.equal((await banco.enviarEventoGitHub('issue_comment', evento(11))).status, 503);
+  banco.reiniciarCoordinador(id);
+  const leer = banco.kv.get;
+  let atrasada = true;
+  t.mock.method(banco.kv, 'get', async (clave: string | string[], tipo?: string) =>
+    atrasada && clave === ficha ? structuredClone(previa) : leer(clave, tipo));
+  assert.equal((await banco.enviarEventoGitHub('issue_comment', evento(11))).status, 503);
+  assert.equal((await banco.enviarEventoGitHub('issue_comment', evento(12))).status, 503);
+  atrasada = false;
+  assert.equal((await banco.enviarEventoGitHub('issue_comment', evento(11))).status, 200);
+  assert.equal((await banco.enviarEventoGitHub('issue_comment', evento(12))).status, 200);
+  const respuestas = (await banco.detalle(id)).respuestas?.filter(r => r.autor === 'equipo');
+  assert.deepEqual(respuestas?.map(r => r.texto), ['Comentario sintético 11', 'Comentario sintético 12']);
+});
+
+test('el recibo de aceptación sobrevive al reinicio y bloquea una réplica anterior al cierre', async (t) => {
+  const banco = await escenario(t);
+  const { id } = await prepararCierreHistorico(banco, 'revision');
+  const evento = { action: 'created', issue: { number: 123, state: 'closed', closed_at: cierreHistorico },
+    comment: { id: 13, user: { type: 'User' }, body: 'Comentario anterior a la aceptación' } };
+  await banco.enviarEventoGitHub('issue_comment', evento);
+  const acuse = await banco.solicitar(`/tickets/${id}/confirmar`, {});
+  assert.equal(acuse.status, 200);
+  banco.reiniciarCoordinador(id);
+  const leer = banco.kv.get;
+  const listar = banco.kv.list;
+  t.mock.method(banco.kv, 'get', async (clave: string | string[], tipo?: string) =>
+    Array.isArray(clave) && clave.some(k => k.startsWith('resolucion-confirmada:')) ? new Map() : leer(clave, tipo));
+  t.mock.method(banco.kv, 'list', async (opciones: Parameters<typeof listar>[0]) =>
+    opciones?.prefix?.startsWith('estado-inicial:') ? { keys: [], list_complete: true } : listar(opciones));
+  const repetida = await banco.enviarEventoGitHub('issue_comment', evento);
+  assert.equal(repetida.status, 200);
+  assert.equal(Object.hasOwn(await repetida.json(), 'estado'), false);
+  const llamadas = banco.github.mock.callCount();
+  assert.equal((await banco.solicitar(`/tickets/${id}/responder`, { texto: 'Mensaje bloqueado' })).status, 409);
+  assert.equal(banco.github.mock.callCount(), llamadas);
+});
+
+test('el fallo de autenticación de GitHub anterior al POST permite reintentar', async (t) => {
+  const banco = await escenario(t);
+  banco.env.GITHUB_APP_INSTALLATION_ID = '2';
+  const id = await banco.crearBorrador();
+  const fetchLocal = globalThis.fetch;
+  let permite = false;
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (String(url).endsWith('/2/access_tokens')) {
+      return permite ? Response.json({ token: 'sintetico', expires_at: '2099-01-01T00:00:00Z' })
+        : new Response(null, { status: 503 });
+    }
+    return fetchLocal(url, init);
+  });
+  const pedir = () => banco.solicitar('/tickets/confirm', { ticket_id: id });
+  assert.equal((await pedir()).status, 502);
+  assert.equal(banco.github.mock.calls.filter(({ arguments: [url] }) => String(url).endsWith('/issues')).length, 0);
+  permite = true;
+  assert.equal((await pedir()).status, 200);
+  assert.equal(banco.github.mock.calls.filter(({ arguments: [url] }) => String(url).endsWith('/issues')).length, 1);
+});
+
+test('responder tras aceptar el cierre no publica, reabre ni gasta cuota', async (t) => {
+  const banco = await escenario(t);
+  const { id } = await prepararCierreHistorico(banco, 'revision');
+  assert.equal((await banco.solicitar(`/tickets/${id}/confirmar`, {})).status, 200);
+  const llamadas = banco.github.mock.callCount();
+  assert.equal((await banco.solicitar(`/tickets/${id}/responder`, { texto: 'Mensaje de prueba' })).status, 409);
+  assert.equal(banco.github.mock.callCount(), llamadas);
+  assert.equal(await banco.kv.get(`reabiertas:${id}`), null);
+  assert.equal(await new Almacen(banco.env.TICKETS_KV).contarMensajesDelDia(userId), 0);
+});
+
+test('un ticket ajeno no revela su existencia al responder o aceptar', async (t) => {
+  const banco = await escenario(t);
+  const id = 'ticket-de-otra-identidad';
+  await banco.kv.put(`ticket:${id}`, JSON.stringify({ ...registroLegado(id), user_id: 'otro', estado: 'resuelta' }));
+  const llamadas = banco.github.mock.callCount();
+  assert.equal((await banco.solicitar(`/tickets/${id}/responder`, { texto: 'Mensaje sintético' })).status, 404);
+  assert.equal((await banco.solicitar(`/tickets/${id}/confirmar`, {})).status, 404);
+  assert.equal(banco.github.mock.callCount(), llamadas);
+});
+
+test('una firma válida de otro repo y una edición no incorporan comentarios', async (t) => {
+  const banco = await escenario(t);
+  const { id } = await prepararCierreHistorico(banco, 'revision');
+  const base = (await banco.detalle(id)).respuestas;
+  const evento = comentarioEnCierre('No debe aparecer', cierreHistorico);
+  assert.equal((await banco.enviarEventoGitHub('issue_comment', { ...evento, repository: { full_name: 'otro/repo' } })).status, 200);
+  assert.equal((await banco.enviarEventoGitHub('issue_comment', { ...evento, action: 'edited' })).status, 200);
+  assert.deepEqual((await banco.detalle(id)).respuestas, base);
+});
+
+test('el fallo confirmado del cierre externo no anula ni repite la aceptación', async (t) => {
+  const banco = await escenario(t);
+  const { id } = await prepararCierreHistorico(banco, 'revision');
+  const fetchLocal = globalThis.fetch;
+  let cierres = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (String(url).endsWith('/issues/123') && init.method === 'PATCH') {
+      cierres++;
+      return new Response(null, { status: 502 });
+    }
+    return fetchLocal(url, init);
+  });
+  const pedir = () => banco.solicitar(`/tickets/${id}/confirmar`, {});
+  const primero = await pedir();
+  assert.equal(primero.status, 200);
+  const aceptacion = await primero.json();
+  assert.ok(aceptacion.confirmada_at);
+  assert.deepEqual(await (await pedir()).json(), aceptacion);
+  assert.equal((await banco.detalle(id)).confirmada_at, aceptacion.confirmada_at);
+  assert.equal(cierres, 1);
+});
+
+test('el contador de reaperturas está separado y pasa a curso desde la tercera', async (t) => {
+  const { solicitar, kv, valores, pendientes } = await escenario(t);
+  const id = 'reapertura-contador';
+  const cerrado = { ...registroLegado(id), estado: 'resuelta' as const, cerrada_at: fecha };
+  await kv.put(`ticket:${id}`, JSON.stringify(cerrado));
+  await kv.put('issue:20', id);
+
+  for (const esperado of ['revision', 'revision', 'curso']) {
+    // Simula una nueva resolución humana; el contador separado permanece.
+    const actual = await kv.get(`ticket:${id}`, 'json');
+    await kv.put(`ticket:${id}`, JSON.stringify({ ...actual, estado: cerrado.estado, cerrada_at: fecha }));
+    const respuesta = await solicitar(`/tickets/${id}/responder`, { texto: 'Sigue ocurriendo.' });
+    assert.equal(respuesta.status, 200);
+    assert.equal((await respuesta.json()).estado, esperado);
+  }
+  assert.equal(valores.get(`reabiertas:${id}`), '3');
+  await Promise.all(pendientes);
+  const respuestas = (await kv.get(`ticket:${id}`, 'json')).respuestas;
+  assert.ok(respuestas.some((respuesta: { autor?: string; texto: string }) =>
+    respuesta.autor === 'usuario' && respuesta.texto === 'Sigue ocurriendo.'));
+});
+
+test('los tickets de Entra comparten cupo por IP y la hora UTC', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-25T23:59:59.000Z') });
+  const { env, valores } = await escenario(t);
+  const ip = '203.0.113.10';
+  const pedir = (ruta: string) => app.request(ruta, {
+    method: 'POST', headers: { 'CF-Connecting-IP': ip },
+  }, env);
+
+  assert.equal((await pedir('/auth/ms/ticket')).status, 200);
+  assert.equal(valores.get(`ratelimit:msticket:${ip}:2026-11-25T23`), '1');
+  assert.equal((await pedir('/auth/ms/ticket-compras')).status, 429);
+  t.mock.timers.tick(1_000);
+  assert.equal((await pedir('/auth/ms/ticket-compras')).status, 200);
+  assert.equal(valores.get(`ratelimit:msticket:${ip}:2026-11-26T00`), '1');
+});
+
+test('las cinco claves temporales usan TTL y ventanas UTC del contrato', async (t) => {
+  const { kv, valores, expiraciones, ttlEscrituras, expirar } = await escenario(t);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-25T23:59:59.000Z') });
+  const almacen = new Almacen(kv as unknown as KVNamespace);
+  const borrador = {
+    ticket_id: 'ttl-borrador', titulo: 'Título', descripcion: 'Descripción',
+    pasos_reproduccion: [], severidad: 'media' as const,
+  };
+  await almacen.guardarBorrador(borrador, userId);
+  assert.equal(expiraciones.get(`borrador:${borrador.ticket_id}`), 1_800);
+
+  const ticket = {
+    ...registroLegado('ttl-confirmacion'), github_issue_number: 123,
+    descripcion: 'Descripción', pasos_reproduccion: [],
+  };
+  await almacen.guardarConfirmacionPendiente({ ticket, contexto: { plataforma: 'android' } });
+  assert.equal(expiraciones.get(`confirmacion:${ticket.ticket_id}`), 86_400);
+  assert.equal(ttlEscrituras.get(`confirmacion:${ticket.ticket_id}`)?.at(-1), 86_400);
+
+  await almacen.incrementarContadorDelDia(userId);
+  await almacen.incrementarAcunadosDeLaHora('192.0.2.10');
+  await almacen.incrementarMensajesDelDia(userId);
+  assert.equal(expiraciones.get(`ratelimit:${userId}:2026-11-25`), 93_600);
+  assert.equal(expiraciones.get('ratelimit:msticket:192.0.2.10:2026-11-25T23'), 10_800);
+  assert.equal(expiraciones.get(`msgs:${userId}:2026-11-25`), 93_600);
+
+  t.mock.timers.tick(1_000);
+  await almacen.incrementarContadorDelDia(userId);
+  await almacen.incrementarAcunadosDeLaHora('192.0.2.10');
+  await almacen.incrementarMensajesDelDia(userId);
+  assert.equal(valores.get(`ratelimit:${userId}:2026-11-26`), '1');
+  assert.equal(valores.get('ratelimit:msticket:192.0.2.10:2026-11-26T00'), '1');
+  assert.equal(valores.get(`msgs:${userId}:2026-11-26`), '1');
+
+  expirar(`borrador:${borrador.ticket_id}`);
+  assert.equal(await kv.get(`borrador:${borrador.ticket_id}`), null);
+  assert.equal(expiraciones.has(`borrador:${borrador.ticket_id}`), false);
+});
+
+test('la conversación retiene las 50 respuestas más recientes en orden cronológico', async (t) => {
+  const { kv, detalle } = await escenario(t);
+  const id = 'ticket-conversacion-larga';
+  const inicio = Date.parse('2026-11-01T00:00:00.000Z');
+  const respuestas = Array.from({ length: 52 }, (_, i) => ({
+    fecha: new Date(inicio + i * 1_000).toISOString(), texto: `Respuesta ${i}`, autor: 'equipo' as const,
+  }));
+  const ticket = { ...registroLegado(id), respuestas };
+  await kv.put(`ticket:${id}`, JSON.stringify(ticket));
+  const nueva = { fecha: new Date(inicio + 52_000).toISOString(), texto: 'Respuesta nueva', autor: 'usuario' as const };
+  await new Almacen(kv as unknown as KVNamespace).anadirRespuesta(id, nueva);
+
+  const actual = await detalle(id);
+  assert.equal(actual.respuestas?.length, 50);
+  assert.deepEqual(actual.respuestas?.map(respuesta => respuesta.texto), [
+    ...Array.from({ length: 49 }, (_, i) => `Respuesta ${i + 3}`), 'Respuesta nueva',
+  ]);
+});
+
+test('un borrador vencido devuelve 404 y exige volver a describir la incidencia', async (t) => {
+  const { crearBorrador, solicitar, expirar, github } = await escenario(t);
+  const id = await crearBorrador();
+  expirar(`borrador:${id}`);
+  const respuesta = await solicitar('/tickets/confirm', { ticket_id: id });
+  assert.equal(respuesta.status, 404);
+  assert.match((await respuesta.json()).error, /ha caducado/i);
+  assert.equal(github.mock.calls.some(({ arguments: [url] }) => String(url).endsWith('/issues')), false);
+});
+
+test('el cupo de altas devuelve 429 y se renueva en medianoche UTC', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-25T23:59:59.000Z') });
+  const { crearBorrador, solicitar, pendientes, valores } = await escenario(t, { maximoTickets: '1' });
+  const primero = await crearBorrador();
+  const segundo = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: primero })).status, 200);
+  await Promise.all(pendientes);
+  const limite = await solicitar('/tickets/confirm', { ticket_id: segundo });
+  assert.equal(limite.status, 429);
+  assert.equal(valores.get(`ratelimit:${userId}:2026-11-25`), '1');
+
+  t.mock.timers.tick(1_000);
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: segundo })).status, 200);
+  await Promise.all(pendientes);
+  assert.equal(valores.get(`ratelimit:${userId}:2026-11-26`), '1');
+});
+
+test('el cupo de mensajes es independiente y se renueva en medianoche UTC', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-25T23:59:59.000Z') });
+  const { crearBorrador, solicitar, pendientes, valores } = await escenario(t);
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  for (let i = 0; i < 10; i++) {
+    assert.equal((await solicitar(`/tickets/${id}/responder`, { texto: `Mensaje ${i + 1}` })).status, 200);
+  }
+  assert.equal(valores.get(`msgs:${userId}:2026-11-25`), '10');
+  assert.equal((await solicitar(`/tickets/${id}/responder`, { texto: 'Exceso' })).status, 429);
+  t.mock.timers.tick(1_000);
+  assert.equal((await solicitar(`/tickets/${id}/responder`, { texto: 'Nuevo día UTC' })).status, 200);
+  assert.equal(valores.get(`msgs:${userId}:2026-11-26`), '1');
+  await Promise.all(pendientes);
+});
+
+test('un comentario humano rechazado no consume el cupo de mensajes', async (t) => {
+  const { crearBorrador, solicitar, valores, pendientes } = await escenario(t, { rechazarComentario: true });
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  assert.equal((await solicitar(`/tickets/${id}/responder`, { texto: 'Mensaje de prueba' })).status, 502);
+  const dia = new Date().toISOString().slice(0, 10);
+  assert.equal(valores.has(`msgs:${userId}:${dia}`), false);
+});
+
+test('el listado combina índices y devuelve los 50 tickets propios más recientes en orden', async (t) => {
+  const { solicitar, kv } = await escenario(t);
+  const base = Date.parse('2026-10-01T00:00:00.000Z');
+  const ids = Array.from({ length: 55 }, (_, i) => `ticket-propio-${String(i).padStart(2, '0')}`);
+  for (const [i, id] of ids.entries()) {
+    const ticket = {
+      ...registroLegado(id),
+      created_at: new Date(base + i * 60_000).toISOString(),
+    };
+    await kv.put(`ticket:${id}`, JSON.stringify(ticket));
+    const orden = String(Number.MAX_SAFE_INTEGER - Date.parse(ticket.created_at)).padStart(16, '0');
+    await kv.put(`ticket-usuario:${encodeURIComponent(userId)}:${orden}:${id}`, id);
+  }
+  const ajeno = { ...registroLegado('ticket-ajeno'), user_id: 'otro-usuario', created_at: new Date(base + 56 * 60_000).toISOString() };
+  await kv.put(`ticket:${ajeno.ticket_id}`, JSON.stringify(ajeno));
+  await kv.put(`ticket-usuario:${encodeURIComponent(ajeno.user_id)}:0000000000000001:${ajeno.ticket_id}`, ajeno.ticket_id);
+  // La copia legada se deduplica frente a la entrada individual y no se migra.
+  await kv.put(`tickets-usuario:${userId}`, JSON.stringify([ids[54], ids[0]]));
+
+  const respuesta = await solicitar('/tickets');
+  assert.equal(respuesta.status, 200);
+  const { tickets } = await respuesta.json();
+  assert.deepEqual(tickets.map((ticket: Ticket) => ticket.ticket_id), ids.slice(5).reverse());
+  assert.equal(tickets.some((ticket: Ticket) => ticket.ticket_id === ajeno.ticket_id), false);
+  assert.deepEqual(JSON.parse((await kv.get(`tickets-usuario:${userId}`))!), [ids[54], ids[0]]);
+});
+
+test('me, alta de borrador y confirmación comparten la frontera exacta de caducidad', async (t) => {
+  const { solicitar, valores, crearBorrador } = await escenario(t);
+  const expira = '2030-01-01T00:00:00.000Z';
+  valores.set(`usuario:${userId}`, JSON.stringify({
+    user_id: userId,
+    email: 'pruebas@example.test',
+    plataforma: 'android',
+    licencia_soporte_activa: true,
+    licencia_expira: expira,
+  }));
+  const borradorId = await crearBorrador();
+
+  t.mock.method(Date, 'now', () => Date.parse(expira));
+  const me = await solicitar('/auth/me');
+  assert.equal(me.status, 200);
+  assert.equal((await me.json()).licencia.activa, false);
+
+  const alta = await solicitar('/tickets', { descripcion: 'Incidencia de prueba' });
+  assert.equal(alta.status, 403);
+  assert.equal((await alta.json()).codigo, 'LICENCIA_CADUCADA');
+
+  const confirmacion = await solicitar('/tickets/confirm', { ticket_id: borradorId });
+  assert.equal(confirmacion.status, 403);
+  assert.equal((await confirmacion.json()).codigo, 'LICENCIA_CADUCADA');
+});
 
 test('POST /tickets conserva el reporte íntegro en el borrador del servidor', async (t) => {
   const { solicitar, kv, valores, github } = await escenario(t);
@@ -256,6 +761,31 @@ test('POST /tickets conserva el reporte íntegro en el borrador del servidor', a
   assert.equal(Object.hasOwn(borrador, 'formato_texto'), false);
   assert.equal(valores.has(`ticket:${borrador.ticket_id}`), false);
   assert.equal(github.mock.callCount(), 0);
+});
+
+test('el límite de 4.000 unidades UTF-16 conserva emoji literal y rechaza 4.001 sin efectos', async (t) => {
+  const { solicitar, kv, valores, llamarIA, github } = await escenario(t);
+  const exacto = `${'a'.repeat(3_998)}🐄`;
+  const excedido = `${exacto}x`;
+  assert.equal(LIMITES.descripcion, 4_000);
+  assert.equal(exacto.length, 4_000, 'el emoji ocupa dos unidades UTF-16');
+  assert.equal(excedido.length, 4_001);
+
+  const aceptado = await solicitar('/tickets', { descripcion: exacto });
+  assert.equal(aceptado.status, 200);
+  const { borrador } = await aceptado.json();
+  const original = await kv.get(`borrador:${borrador.ticket_id}`, 'json');
+  assert.equal(original.descripcion_original, exacto);
+  assert.equal(original.descripcion_original.length, 4_000);
+  assert.equal(original.descripcion_original.endsWith('🐄'), true);
+  assert.equal(llamarIA.mock.callCount(), 1);
+
+  const valoresAntesDelRechazo = new Map(valores);
+  const respuestaRechazada = await solicitar('/tickets', { descripcion: excedido });
+  assert.equal(respuestaRechazada.status, 400);
+  assert.equal(llamarIA.mock.callCount(), 1, 'no invoca IA para el texto excedido');
+  assert.deepEqual([...valores], [...valoresAntesDelRechazo], 'no escribe en KV al rechazar');
+  assert.equal(github.mock.callCount(), 0, 'no publica en GitHub');
 });
 
 test('POST /tickets rechaza un reporte que supera el límite antes de invocar IA', async (t) => {
@@ -538,7 +1068,7 @@ test('un comentario de seguimiento no convierte un primer análisis fallido en a
   const ticket = await detalle(id);
   assert.equal(ticket.estado, 'enviada');
   assert.equal(ticket.analisis_estado, 'fallido');
-  assert.equal(ticket.respuestas?.at(-1)?.texto, seguimiento);
+  assert.ok(ticket.respuestas?.some(r => r.texto === seguimiento && r.autor === 'ia'));
 });
 
 test('el análisis terminado no hace retroceder un ticket atendido por el equipo', async (t) => {
@@ -580,11 +1110,11 @@ test('el límite temporal de una escritura de KV no deja el análisis de reserva
   assert.equal(ticket.respuestas?.length, 1);
 });
 
-test('el fallo de GitHub al crear el issue devuelve 502 sin registrar su cuerpo', async (t) => {
+test('el fallo de GitHub al crear el issue devuelve 503 sin registrar su cuerpo', async (t) => {
   const logs = capturarLogs(t);
   const { crearBorrador, solicitar } = await escenario(t, { rechazarIssue: true });
   const id = await crearBorrador();
-  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 502);
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 503);
   logs.verificarPrivacidad();
 });
 
@@ -1296,13 +1826,12 @@ test('las etiquetas avanzadas concurrentes conservan la conversación y el cierr
   assert.equal(confirmada.cerrada_at, cerrada);
 
   const reabierta = await solicitar(`/tickets/${id}/responder`, { texto: 'El problema sigue ocurriendo.' });
-  assert.equal(reabierta.status, 200);
-  assert.equal((await reabierta.json()).estado, 'revision');
-  const trasReabrir = await detalle(id);
-  assert.equal(trasReabrir.estado, 'revision');
-  assert.equal(trasReabrir.cerrada_at, null);
-  assert.equal(trasReabrir.confirmada_at, null);
-  assert.equal(trasReabrir.respuestas?.length, 3);
+  assert.equal(reabierta.status, 409);
+  const trasReintentar = await detalle(id);
+  assert.equal(trasReintentar.estado, 'resuelta');
+  assert.equal(trasReintentar.cerrada_at, cerrada);
+  assert.equal(trasReintentar.confirmada_at, confirmada.confirmada_at);
+  assert.equal(trasReintentar.respuestas?.length, 2);
 });
 
 test('una revisión sin fecha o reenviada no desplaza enviada fechada', async (t) => {
@@ -1381,8 +1910,11 @@ for (const estado of ['revision', 'curso'] as const) {
     assert.equal(tickets[0].estado, 'resuelta');
     assert.equal(tickets[0].cerrada_at, cierreHistorico);
 
-    assert.equal((await solicitar(`/tickets/${id}/responder`, { texto: 'La incidencia sigue ocurriendo.' })).status, 200);
-    assert.equal((await detalle(id)).estado, 'revision');
+    const reapertura = new Date(Date.now() + 500).toISOString();
+    assert.equal((await enviarEventoGitHub('issues', {
+      action: 'reopened', issue: { number: 123, state: 'open', updated_at: reapertura, labels: [] },
+    })).status, 200);
+    assert.equal((await detalle(id)).estado, 'curso');
     const nuevoCierre = new Date(Date.now() + 1_000).toISOString();
     assert.equal((await enviarEventoGitHub('issues', {
       action: 'closed',
@@ -1423,10 +1955,10 @@ test('confirmar un cierre histórico desde una réplica obsoleta conserva el men
     replicaObsoleta && clave === ficha ? structuredClone(historico) : leer(clave, tipo));
   const github = globalThis.fetch;
   let fichaConRespuesta: unknown;
+  let entregaConcurrente: Promise<Response> | undefined;
   t.mock.method(globalThis, 'fetch', async (url: string, opciones: RequestInit) => {
     if (String(url).endsWith('/comments') && String(opciones.body).includes('Confirmo que la solucion funciona.')) {
-      assert.equal((await enviarEventoGitHub('issue_comment', comentarioEnCierre(mensaje, cierreHistorico))).status, 200);
-      fichaConRespuesta = await leer(ficha, 'json');
+      entregaConcurrente = enviarEventoGitHub('issue_comment', comentarioEnCierre(mensaje, cierreHistorico));
       replicaObsoleta = true;
     }
     return github(url, opciones);
@@ -1434,6 +1966,8 @@ test('confirmar un cierre histórico desde una réplica obsoleta conserva el men
 
   const respuesta = await solicitar(`/tickets/${id}/confirmar`, {});
   replicaObsoleta = false;
+  assert.equal((await entregaConcurrente)?.status, 200);
+  fichaConRespuesta = await leer(ficha, 'json');
   assert.ok(fichaConRespuesta);
   assert.equal(respuesta.status, 200);
   assert.deepEqual(await kv.get(ficha, 'json'), fichaConRespuesta);

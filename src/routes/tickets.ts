@@ -21,7 +21,8 @@ import {
 import {
   cambiarAperturaDelIssue,
   comentarIssue,
-  crearIssue,
+  marcadorTicket,
+  FalloAntesDeCrearIssue,
   reemplazarEtiquetaDeEstado,
 } from '../services/github';
 import {
@@ -31,6 +32,7 @@ import {
   comentarioPrimeraRespuesta,
 } from '../utils/agente';
 import { Almacen, type ConfirmacionPendiente } from '../services/storage';
+import { coordinar, huella, type ContextoCoordinado, type CoordinacionTicket } from '../services/coordinacion-ticket';
 import { requiereLicencia, requiereSesion } from '../middleware/auth';
 import { limitarTickets, respuestaLimiteTickets } from '../middleware/rateLimit';
 import {
@@ -98,6 +100,7 @@ function componerCuerpoIssue(
     '',
     '---',
     '_Incidencia enviada desde la app y validada por la persona que la reporta._',
+    marcadorTicket(ticketId),
   );
   return partes.join('\n');
 }
@@ -295,14 +298,16 @@ async function asegurarSeguimiento(almacen: Almacen, ticket: Ticket): Promise<bo
 }
 
 async function registrarConfirmacion(
-  c: Context<{ Bindings: Env; Variables: Variables }>,
+  c: ContextoCoordinado,
   almacen: Almacen,
   confirmacion: ConfirmacionPendiente,
+  coord: CoordinacionTicket,
 ): Promise<Response> {
   const { ticket, contexto } = confirmacion;
   const id = ticket.ticket_id;
   try {
     await almacen.guardarTicket(ticket);
+    await coord.reservar('ficha-alta');
   } catch {
     registrarResultadoIA(id, 'confirmacion', 'fallido', 'persistencia');
     await almacen.guardarConfirmacionPendiente(confirmacion).catch(() => {
@@ -318,14 +323,10 @@ async function registrarConfirmacion(
     pasos_reproduccion: ticket.pasos_reproduccion,
     severidad: ticket.severidad,
   };
-  c.executionCtx.waitUntil(agenteResponde(c.env, ticket.github_issue_number, borrador, contexto));
-
-  const [seguimientoDisponible] = await Promise.all([
-    asegurarSeguimiento(almacen, ticket),
-    almacen.incrementarContadorDelDia(ticket.user_id).catch(() => {
-      registrarResultadoIA(id, 'confirmacion', 'fallido', 'cuota');
-    }),
-  ]);
+  if (await coord.reservar('analisis')) {
+    c.executionCtx.waitUntil(agenteResponde(c.env, ticket.github_issue_number, borrador, contexto));
+  }
+  const seguimientoDisponible = await asegurarSeguimiento(almacen, ticket);
   if (!seguimientoDisponible) return c.json(CONFIRMACION_PENDIENTE, 503);
   return c.json(resumenConfirmacion(ticket));
 }
@@ -345,25 +346,42 @@ rutas.post('/confirm', requiereSesion, requiereLicencia, async (c) => {
     return c.json({ error: 'La severidad debe ser alta, media o baja.' }, 400);
   }
 
-  const usuario = c.get('usuario');
+  return coordinar(c.env, ticketId, 'alta', { usuario: origen(c), cuerpo });
+});
+
+function origen(c: Context<{ Bindings: Env; Variables: Variables }>) {
+  const { user_id, plataforma } = c.get('usuario');
+  return { user_id, plataforma };
+}
+
+export async function confirmarAlta(c: ContextoCoordinado) {
+  const { id: ticketId, cuerpo, usuario } = c.get('operacion');
+  const coord = c.get('coord');
+  const severidadElegida = cuerpo.severidad;
+  if (severidadElegida !== undefined && !esSeveridad(severidadElegida)) return c.json({}, 400);
   const almacen = new Almacen(c.env.TICKETS_KV);
   const confirmado = await almacen.obtenerTicketBase(ticketId).catch(() => undefined);
   if (confirmado === undefined) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
   if (confirmado) {
     if (confirmado.user_id !== usuario.user_id) return c.json({ error: 'Ese borrador no es tuyo' }, 403);
     if (!await asegurarSeguimiento(almacen, confirmado)) return c.json(CONFIRMACION_PENDIENTE, 503);
-    return c.json(resumenConfirmacion(confirmado));
+    const proyectado = await almacen.proyectarTicketConEstado(confirmado);
+    const aceptada = await coord.aceptacionVigente(proyectado);
+    return c.json(resumenConfirmacion(aceptada ? { ...proyectado, estado: 'resuelta' } : proyectado));
   }
 
+  if (await coord.tieneRecibo('ficha-alta')) return c.json(CONFIRMACION_PENDIENTE, 503);
   const pendiente = await almacen.obtenerConfirmacionPendiente(ticketId).catch(() => undefined);
   if (pendiente === undefined) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
   if (pendiente) {
     if (pendiente.ticket.user_id !== usuario.user_id) return c.json({ error: 'Ese borrador no es tuyo' }, 403);
-    return registrarConfirmacion(c, almacen, pendiente);
+    return registrarConfirmacion(c, almacen, pendiente, coord);
   }
 
-  const limite = await respuestaLimiteTickets(c, usuario.user_id);
-  if (limite) return limite;
+  if (!await coord.hayAlta()) {
+    const limite = await respuestaLimiteTickets(c, usuario.user_id);
+    if (limite) return limite;
+  }
   const borrador = await almacen.obtenerBorrador(ticketId);
 
   if (!borrador) {
@@ -400,30 +418,24 @@ rutas.post('/confirm', requiereSesion, requiereLicencia, async (c) => {
     version_so: cuerpo.contexto?.version_so,
   };
 
-  let numeroIssue: number;
+  const ahora = await coord.fechaAlta();
+  const datos = {
+    titulo: limpiarTexto(titulo, LIMITES.titulo),
+    cuerpo: componerCuerpoIssue(descripcion, pasos, contexto, ticketId),
+    severidad,
+  };
+  const edicion = await huella({ titulo, descripcion, pasos, severidad, contexto });
+  let resultado;
   try {
-    numeroIssue = await crearIssue(c.env, {
-      titulo: limpiarTexto(titulo, LIMITES.titulo),
-      cuerpo: componerCuerpoIssue(descripcion, pasos, contexto, ticketId),
-      severidad,
-    });
-  } catch {
+    resultado = await coord.alta(ticketId, edicion, ahora, datos);
+  } catch (error) {
+    if (!(error instanceof FalloAntesDeCrearIssue)) throw error;
     registrarResultadoIA(ticketId, 'primera_respuesta', 'fallido', 'github');
     return c.json({ error: 'No se pudo registrar la incidencia. Intentalo de nuevo.' }, 502);
   }
+  if (resultado.tipo === 'pendiente') return c.json(CONFIRMACION_PENDIENTE, 503);
+  const numeroIssue = resultado.numeroIssue;
 
-  // La hipotesis de la IA va aparte, como comentario: no es un diagnostico
-  // confirmado y no debe leerse como parte del reporte del usuario.
-  if (causa) {
-    const publicada = await comentarIssue(
-      c.env,
-      numeroIssue,
-      `**Hipotesis generada automaticamente** (sin verificar):\n\n${limpiarTexto(causa, LIMITES.causa)}`,
-    ).catch(() => false);
-    if (!publicada) registrarResultadoIA(ticketId, 'borrador', 'fallido', 'github');
-  }
-
-  const ahora = new Date().toISOString();
   const ticket: ConfirmacionPendiente['ticket'] = {
     ticket_id: ticketId,
     github_issue_number: numeroIssue,
@@ -440,8 +452,22 @@ rutas.post('/confirm', requiereSesion, requiereLicencia, async (c) => {
     updated_at: ahora,
   };
 
-  return registrarConfirmacion(c, almacen, { ticket, contexto });
-});
+  const confirmacion = { ticket, contexto };
+  if (resultado.tipo === 'creada') {
+    await almacen.incrementarContadorDelDia(ticket.user_id).catch(() => {
+      registrarResultadoIA(ticketId, 'confirmacion', 'fallido', 'cuota');
+    });
+    if (causa) {
+      const publicada = await comentarIssue(c.env, numeroIssue,
+        `**Hipotesis generada automaticamente** (sin verificar):
+
+${limpiarTexto(causa, LIMITES.causa)}`,
+      ).catch(() => false);
+      if (!publicada) registrarResultadoIA(ticketId, 'borrador', 'fallido', 'github');
+    }
+  }
+  return registrarConfirmacion(c, almacen, confirmacion, coord);
+}
 
 /** Listado de incidencias propias. No exige licencia: el historial sigue visible. */
 rutas.get('/', requiereSesion, async (c) => {
@@ -491,24 +517,26 @@ rutas.get('/', requiereSesion, async (c) => {
  * puede seguir hablando de ella aunque su licencia caduque.
  */
 rutas.post('/:id/responder', requiereSesion, async (c) => {
-  const usuario = c.get('usuario');
   const id = c.req.param('id');
   if (!id) return c.json({ error: 'Falta el identificador' }, 400);
-
   const cuerpo = await c.req.json().catch(() => null);
   const texto = limpiarTexto(cuerpo?.texto, LIMITES.mensaje);
   if (!texto) return c.json({ error: 'El mensaje esta vacio' }, 400);
+  return coordinar(c.env, id, 'respuesta', { usuario: origen(c), cuerpo: { texto } });
+});
 
+export async function responderTicket(c: ContextoCoordinado) {
+  const { id, usuario, cuerpo: { texto } } = c.get('operacion');
+  const coord = c.get('coord');
   const almacen = new Almacen(c.env.TICKETS_KV);
-  const ticket = await almacen.obtenerTicketConEstado(id, usuario.user_id).catch(() => undefined);
-  if (ticket === undefined) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
-  // Mismo 404 que en el detalle: no se filtra que la incidencia exista.
-  if (!ticket) {
-    return c.json({ error: 'Incidencia no encontrada' }, 404);
-  }
+  const base = await almacen.obtenerTicketBase(id);
+  if (base?.user_id !== usuario.user_id) return c.json({ error: 'Incidencia no encontrada' }, 404);
+  const ticket = await almacen.proyectarTicketConEstado(base);
+  if (await coord.aceptacionVigente(ticket)) return c.json({ error: 'Esta resolución ya fue aceptada' }, 409);
   if (ticket.github_issue_number === null) {
     return c.json({ error: 'Esta incidencia todavia no admite mensajes' }, 409);
   }
+  if (!await coord.fichaActual(base)) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
 
   const maximo = parseInt(c.env.MAX_MENSAJES_PER_DAY ?? '10', 10) || 10;
   const usados = await almacen.contarMensajesDelDia(usuario.user_id);
@@ -516,11 +544,17 @@ rutas.post('/:id/responder', requiereSesion, async (c) => {
     return c.json({ error: 'Has enviado demasiados mensajes hoy. Intentalo manana.' }, 429);
   }
 
+  let intento: string | null | undefined;
   const publicado = await comentarIssue(
     c.env,
     ticket.github_issue_number,
     comentarioDelUsuario(texto),
-  );
+    async () => {
+      intento = await coord.prepararRespuesta(texto);
+      return intento !== null;
+    },
+  ).catch(() => false);
+  if (intento === null) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
   if (!publicado) {
     return c.json({ error: 'No se ha podido enviar el mensaje. Intentalo mas tarde.' }, 502);
   }
@@ -534,7 +568,7 @@ rutas.post('/:id/responder', requiereSesion, async (c) => {
   // incidencia «en curso» con el issue cerrado no la ve nadie.
   let estado: EstadoTicket | undefined;
   if (ticket.estado === 'resuelta') {
-    const reabierto = await cambiarAperturaDelIssue(c.env, ticket.github_issue_number, true);
+    const reabierto = await cambiarAperturaDelIssue(c.env, ticket.github_issue_number, true).catch(() => false);
     if (reabierto) {
       // El contador vive en su propia clave (no dentro del ticket) para que el
       // webhook, que guarda una copia a veces vieja, no lo devuelva atras.
@@ -547,7 +581,9 @@ rutas.post('/:id/responder', requiereSesion, async (c) => {
   }
 
   const respuesta = { fecha: new Date().toISOString(), texto, autor: 'usuario' as const };
-  const actualizado = await almacen.anadirRespuesta(id, respuesta, { estado });
+  const marca = await coord.marcarEscritura();
+  const actualizado = await almacen.anadirRespuesta(id, respuesta, { estado }, base, marca);
+  if (intento) await coord.terminarRespuesta(intento);
   await almacen.incrementarMensajesDelDia(usuario.user_id);
 
   // El agente lee el hilo, contesta y, si la conversacion ya lo evidencia,
@@ -557,7 +593,7 @@ rutas.post('/:id/responder', requiereSesion, async (c) => {
   }
 
   return c.json({ respuesta, estado: actualizado?.estado ?? ticket.estado });
-});
+}
 
 /**
  * El usuario confirma que la solucion le funciona.
@@ -573,36 +609,35 @@ rutas.post('/:id/responder', requiereSesion, async (c) => {
  * equipo. Es la degradacion contraria a la de /responder, y a proposito.
  */
 rutas.post('/:id/confirmar', requiereSesion, async (c) => {
-  const usuario = c.get('usuario');
   const id = c.req.param('id');
   if (!id) return c.json({ error: 'Falta el identificador' }, 400);
+  return coordinar(c.env, id, 'aceptacion', { usuario: origen(c) });
+});
 
+export async function aceptarResolucion(c: ContextoCoordinado) {
+  const { id, usuario } = c.get('operacion');
+  const coord = c.get('coord');
   const almacen = new Almacen(c.env.TICKETS_KV);
-  const ticket = await almacen.obtenerTicketConEstado(id, usuario.user_id).catch(() => undefined);
-  if (ticket === undefined) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
-  if (!ticket) {
-    return c.json({ error: 'Incidencia no encontrada' }, 404);
-  }
+  const base = await almacen.obtenerTicketBase(id);
+  if (base?.user_id !== usuario.user_id) return c.json({ error: 'Incidencia no encontrada' }, 404);
+  const ticket = await almacen.proyectarTicketConEstado(base);
+  if (ticket.confirmada_at) return c.json({ confirmada_at: ticket.confirmada_at });
+  const vigente = await coord.aceptacionVigente(ticket);
   if (ticket.estado !== 'resuelta') {
+    if (vigente) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
     return c.json({ error: 'Esta incidencia todavia no esta resuelta' }, 409);
   }
-  if (ticket.confirmada_at) {
-    return c.json({ confirmada_at: ticket.confirmada_at });
+  if (!vigente && !await coord.fichaActual(base)) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
+  const aceptacion = vigente ?? await coord.guardarAceptacion(ticket);
+  // El comprobante está vinculado al cierre que se aceptó, no al que devuelva una réplica posterior.
+  const fecha = await almacen.confirmarResolucion({ ...ticket, cerrada_at: aceptacion.cierre }, aceptacion.fecha);
+  if (ticket.github_issue_number !== null && await coord.reservar(`cierre:${aceptacion.fecha}`)) {
+    await comentarIssue(c.env, ticket.github_issue_number,
+      comentarioDelUsuario('Confirmo que la solucion funciona. Gracias.')).catch(() => false);
+    await cambiarAperturaDelIssue(c.env, ticket.github_issue_number, false).catch(() => false);
   }
-
-  if (ticket.github_issue_number !== null) {
-    await comentarIssue(
-      c.env,
-      ticket.github_issue_number,
-      comentarioDelUsuario('Confirmo que la solucion funciona. Gracias.'),
-    );
-    await cambiarAperturaDelIssue(c.env, ticket.github_issue_number, false);
-  }
-
-  const fecha = await almacen.confirmarResolucion(ticket).catch(() => null);
-  if (!fecha) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
   return c.json({ confirmada_at: fecha });
-});
+}
 
 rutas.get('/:id', requiereSesion, async (c) => {
   const usuario = c.get('usuario');
@@ -634,7 +669,7 @@ rutas.get('/:id', requiereSesion, async (c) => {
     confirmada_at: ticket.confirmada_at ?? null,
     // Aqui si va el hilo completo: es la pantalla donde el usuario lee lo que
     // le ha contestado el equipo.
-    respuestas: ticket.respuestas ?? [],
+    respuestas: (ticket.respuestas ?? []).map(({ github_comment_id: _interno, ...respuesta }) => respuesta),
   });
 });
 

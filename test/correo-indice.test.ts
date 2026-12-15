@@ -17,10 +17,11 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import type { Usuario } from '../src/types.ts';
+import { guardarUsuarioYRetirarCorreoAnterior } from '../src/services/usuario.ts';
 
 const USER_ID = '14178bc3012cb769a3f061a41de05a21';
-const VIEJO = 'viejo@ejemplo.es';
-const NUEVO = 'nuevo@ejemplo.es';
+const VIEJO = 'viejo@example.test';
+const NUEVO = 'nuevo@example.test';
 
 function ficha(email: string): Usuario {
   return {
@@ -68,16 +69,7 @@ async function guardarYRetirar(
   usuario: Usuario,
   actualizandoEmail: boolean,
 ): Promise<void> {
-  const a = almacen(indice, usuario);
-  if (!actualizandoEmail) {
-    await a.guardarUsuario(usuario);
-    return;
-  }
-  const base = await a.obtenerUsuario(usuario.user_id);
-  await a.guardarUsuario(usuario);
-  if (base?.email && base.email !== usuario.email) {
-    await a.retirarIndiceEmail(base.email, usuario.user_id);
-  }
+  await guardarUsuarioYRetirarCorreoAnterior(almacen(indice, usuario), usuario, actualizandoEmail);
 }
 
 function indiceCon(correo: string): Indice {
@@ -122,7 +114,27 @@ test('un arranque normal NO retira el indice guardado', async () => {
   await guardarYRetirar(indice, { ...ficha(''), email: '' }, false);
 
   assert.equal(indice.emails.get(NUEVO), USER_ID, 'el indice debe seguir ahi');
+  assert.equal(indice.usuarios.get(USER_ID)?.email, NUEVO, 'el correo persistido no debe quedar vacío');
   assert.deepEqual(indice.retirados, [], 'no se debe retirar nada');
+});
+
+test('correo equivalente normalizado no retira el mismo índice', async () => {
+  const indice = indiceCon(VIEJO);
+
+  await guardarYRetirar(indice, ficha(VIEJO.toUpperCase()), true);
+
+  assert.equal(indice.emails.get(VIEJO), USER_ID);
+  assert.deepEqual(indice.retirados, []);
+});
+
+test('retira el índice si el correo persistido cambió aunque el flag no lo indique', async () => {
+  const indice = indiceCon(VIEJO);
+
+  await guardarYRetirar(indice, ficha(NUEVO), false);
+
+  assert.equal(indice.emails.has(VIEJO), false);
+  assert.equal(indice.emails.get(NUEVO), USER_ID);
+  assert.deepEqual(indice.retirados, [VIEJO]);
 });
 
 test('ficha nueva sin correo previo: guarda y no toca nada', async () => {

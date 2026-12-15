@@ -47,7 +47,7 @@ interface ResultadoAnalisis {
   respuesta: RespuestaTicket;
 }
 
-type TicketBase = Ticket & { enviada_manual?: true; analisis_desde?: string; estado_desde?: number };
+type TicketBase = Ticket & { mutacion_id?: string; enviada_manual?: true; analisis_desde?: string; estado_desde?: number };
 type CambioDeEstado = { estado: EstadoTicket; fecha: number };
 
 export interface ConfirmacionPendiente {
@@ -379,11 +379,10 @@ export class Almacen {
     return aplicarConfirmacionResolucion(ticket, confirmaciones, ultimaApertura);
   }
 
-  async confirmarResolucion(ticket: Ticket): Promise<string> {
+  async confirmarResolucion(ticket: Ticket, fecha = new Date().toISOString()): Promise<string> {
     const clave = claveConfirmacionResolucion(ticket.ticket_id, ticket.cerrada_at);
     const existente = ticket.cerrada_at ? await this.kv.get<string>(clave, 'json') : null;
     if (existente) return existente;
-    const fecha = new Date().toISOString();
     await reintentarEscritura(() => this.kv.put(clave, JSON.stringify(fecha)));
     return fecha;
   }
@@ -404,6 +403,10 @@ export class Almacen {
   async obtenerTicketConEstado(ticketId: string, userId: string): Promise<Ticket | null> {
     const ticket = await this.obtenerTicketBase(ticketId);
     if (ticket?.user_id !== userId) return null;
+    return this.proyectarTicketConEstado(ticket);
+  }
+
+  async proyectarTicketConEstado(ticket: TicketBase): Promise<Ticket> {
     const cambios = await this.leerCambiosDelTicket(ticket);
     return this.agregarConfirmacionResolucion(componerTicket(ticket, null, cambios), fechaUltimaApertura(ticket, cambios));
   }
@@ -479,6 +482,10 @@ export class Almacen {
    * Devuelve null si el issue no tiene ticket asociado: pasa con los issues
    * creados a mano en el repo, y no es un error.
    */
+  obtenerIdPorIssue(numeroIssue: number): Promise<string | null> {
+    return this.kv.get(`issue:${numeroIssue}`, 'text');
+  }
+
   async aplicarEventoDeIssue(
     numeroIssue: number,
     cambios: {
@@ -489,10 +496,12 @@ export class Almacen {
       analizadaExplicita?: boolean;
       respuesta?: RespuestaTicket;
     },
+    base?: TicketBase,
+    marca?: string,
   ): Promise<Ticket | null> {
-    const ticketId = await this.kv.get(`issue:${numeroIssue}`, 'text');
+    const ticketId = base?.ticket_id ?? await this.obtenerIdPorIssue(numeroIssue);
     if (!ticketId) return null;
-    const ticket = await this.obtenerTicketBase(ticketId);
+    const ticket = base ?? await this.obtenerTicketBase(ticketId);
     if (!ticket) return null;
     if (!cambios.respuesta) {
       // La primera respuesta ya determina analizada. El eco de GitHub no
@@ -532,6 +541,7 @@ export class Almacen {
     ticket.respuestas = [...(ticket.respuestas ?? []), cambios.respuesta].slice(-50);
 
     ticket.updated_at = new Date().toISOString();
+    if (marca) ticket.mutacion_id = marca;
     await this.kv.put(`ticket:${ticketId}`, JSON.stringify(ticket));
     // La lectura del análisis no invalida un webhook ya aplicado.
     return this.agregarResultadoAnalisis(ticket).catch(() => ticket);
@@ -548,8 +558,10 @@ export class Almacen {
     ticketId: string,
     respuesta: RespuestaTicket,
     cambios: { estado?: EstadoTicket } = {},
+    base?: TicketBase,
+    marca?: string,
   ): Promise<Ticket | null> {
-    const ticket = await this.obtenerTicketBase(ticketId);
+    const ticket = base ?? await this.obtenerTicketBase(ticketId);
     if (!ticket) return null;
     const desde = fechaEstadoEnFicha(ticket);
     if (desde !== undefined) ticket.estado_desde = desde;
@@ -566,6 +578,7 @@ export class Almacen {
       }
     }
     ticket.updated_at = new Date().toISOString();
+    if (marca) ticket.mutacion_id = marca;
     await this.kv.put('ticket:' + ticketId, JSON.stringify(ticket));
     return this.agregarResultadoAnalisis(ticket).catch(() => ticket);
   }

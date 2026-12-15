@@ -17,6 +17,7 @@ const API = 'https://api.github.com';
 const UA = 'livestock-manager-support-api';
 
 /** Cache del installation token en memoria del isolate (expira a la hora). */
+let instalacionCacheada: string | undefined;
 let tokenCacheado: { token: string; expira: number } | null = null;
 
 /** Longitud en formato DER: corta si cabe en un byte, larga si no. */
@@ -101,7 +102,8 @@ async function jwtDeApp(env: Env): Promise<string> {
 
 /** Token de instalacion, de corta duracion. Se cachea hasta 5 min antes de caducar. */
 async function tokenDeInstalacion(env: Env): Promise<string> {
-  if (tokenCacheado && tokenCacheado.expira > Date.now() + 5 * 60 * 1000) {
+  const instalacion = `${env.GITHUB_APP_ID}:${env.GITHUB_APP_INSTALLATION_ID}`;
+  if (instalacionCacheada === instalacion && tokenCacheado && tokenCacheado.expira > Date.now() + 5 * 60 * 1000) {
     return tokenCacheado.token;
   }
   const jwt = await jwtDeApp(env);
@@ -120,6 +122,8 @@ async function tokenDeInstalacion(env: Env): Promise<string> {
     throw new Error(`No se pudo obtener el installation token (${respuesta.status})`);
   }
   const datos = (await respuesta.json()) as { token: string; expires_at: string };
+  if (typeof datos.token !== 'string' || !datos.token) throw new Error('Token de instalación no disponible');
+  instalacionCacheada = instalacion;
   tokenCacheado = { token: datos.token, expira: Date.parse(datos.expires_at) };
   return datos.token;
 }
@@ -128,8 +132,9 @@ async function peticionGitHub(
   env: Env,
   ruta: string,
   init: RequestInit = {},
+  tokenPreparado?: string,
 ): Promise<Response> {
-  const token = await tokenDeInstalacion(env);
+  const token = tokenPreparado ?? await tokenDeInstalacion(env);
   return fetch(`${API}${ruta}`, {
     ...init,
     headers: {
@@ -148,25 +153,47 @@ export interface DatosIssue {
   severidad: Severidad;
 }
 
-/** Crea el issue en el repo de soporte. Devuelve el numero asignado. */
+/** Solo una excepción anterior a la llamada de creación autoriza otro POST. */
+export class FalloAntesDeCrearIssue extends Error {}
+
+function rutaIssues(env: Env): string {
+  return `/repos/${env.GITHUB_REPO_OWNER}/${env.GITHUB_REPO_NAME}/issues`;
+}
+
+export const marcadorTicket = (id: string) => `<!-- livestock-ticket:${encodeURIComponent(id)} -->`;
+
+/** Crea el issue en el repo de soporte. Devuelve el número asignado. */
 export async function crearIssue(env: Env, datos: DatosIssue): Promise<number> {
-  const respuesta = await peticionGitHub(
-    env,
-    `/repos/${env.GITHUB_REPO_OWNER}/${env.GITHUB_REPO_NAME}/issues`,
-    {
-      method: 'POST',
-      body: JSON.stringify({
-        title: datos.titulo,
-        body: datos.cuerpo,
-        labels: ['estado:enviada', `severidad:${datos.severidad}`],
-      }),
-    },
-  );
-  if (!respuesta.ok) {
-    throw new Error(`GitHub rechazo la creacion del issue (${respuesta.status})`);
-  }
-  const issue = (await respuesta.json()) as { number: number };
+  const token = await tokenDeInstalacion(env).catch(() => { throw new FalloAntesDeCrearIssue(); });
+  const respuesta = await peticionGitHub(env, rutaIssues(env), {
+    method: 'POST', redirect: 'manual',
+    body: JSON.stringify({
+      title: datos.titulo,
+      body: datos.cuerpo,
+      labels: ['estado:enviada', `severidad:${datos.severidad}`],
+    }),
+  }, token);
+  if (!respuesta.ok) throw new Error('Resultado de alta no verificable');
+  const issue = (await respuesta.json()) as { number?: number };
+  if (!numeroGitHubValido(issue.number)) throw new Error('Issue sin número verificable');
   return issue.number;
+}
+
+export function numeroGitHubValido(numero: unknown): numero is number {
+  return typeof numero === 'number' && Number.isSafeInteger(numero) && numero > 0;
+}
+
+/** Consulta acotada, solo al repo designado. No encontrarlo no habilita un POST. */
+export async function reconciliarIssue(env: Env, id: string): Promise<number | undefined> {
+  const respuesta = await peticionGitHub(env, `${rutaIssues(env)}?state=all&per_page=100`, { redirect: 'manual' });
+  if (!respuesta.ok) return;
+  const issues = (await respuesta.json()) as { number?: number; body?: string; pull_request?: unknown; url?: string }[];
+  if (!Array.isArray(issues)) return;
+  const marcador = marcadorTicket(id);
+  const coincidencias = issues.filter(issue => issue && !issue.pull_request &&
+    numeroGitHubValido(issue.number) && issue.url === `${API}${rutaIssues(env)}/${issue.number}` &&
+    typeof issue.body === 'string' && issue.body.endsWith(String.fromCharCode(10) + marcador));
+  if (coincidencias.length === 1) return coincidencias[0]?.number;
 }
 
 /**
@@ -198,11 +225,15 @@ export async function comentarIssue(
   env: Env,
   numero: number,
   texto: string,
+  antesDelPost?: () => Promise<boolean>,
 ): Promise<boolean> {
+  const token = antesDelPost ? await tokenDeInstalacion(env) : undefined;
+  if (antesDelPost && !await antesDelPost()) return false;
   const respuesta = await peticionGitHub(
     env,
     `/repos/${env.GITHUB_REPO_OWNER}/${env.GITHUB_REPO_NAME}/issues/${numero}/comments`,
-    { method: 'POST', body: JSON.stringify({ body: texto }) },
+    { method: 'POST', body: JSON.stringify({ body: texto }), redirect: 'manual' },
+    token,
   );
   return respuesta.ok;
 }

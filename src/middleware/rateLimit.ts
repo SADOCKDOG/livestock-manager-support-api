@@ -27,7 +27,7 @@ export async function limitarTickets(c: Ctx, next: Next) {
   await next();
 }
 
-export async function respuestaLimiteTickets(c: Ctx, userId: string) {
+export async function respuestaLimiteTickets(c: Pick<Ctx, 'env' | 'json'>, userId: string) {
   const maximo = parseInt(c.env.MAX_TICKETS_PER_DAY ?? '5', 10) || 5;
   const almacen = new Almacen(c.env.TICKETS_KV);
   const usados = await almacen.contarTicketsDelDia(userId);
