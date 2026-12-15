@@ -1,0 +1,47 @@
+# Worker de QA de Soporte. Aislado de producción: KV, repositorio y secretos propios.
+# La URL de clientes solo se abre durante un ensayo; por eso workers_dev queda en false.
+name = "livestock-manager-support-api-qa"
+main = "../src/index.ts"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = false
+preview_urls = false
+
+[vars]
+ENTORNO = "qa"
+GITHUB_REPO_OWNER = "SADOCKDOG"
+GITHUB_REPO_NAME = "livestock-support-qa"
+MAX_TICKETS_PER_DAY = "5"
+MAX_MENSAJES_PER_DAY = "10"
+MAX_TICKETS_MS_POR_HORA = "30"
+QA_ACCESS_OAUTH = "1"
+QA_ACCESS_ISSUER = "https://livestock-desktop.cloudflareaccess.com"
+QA_ACCESS_AUDIENCE = "f80e3cdd67ac141b2fba3798b13f22717107116152a39a60e44d56c2ddf90ed8"
+
+[ai]
+binding = "AI"
+
+[[kv_namespaces]]
+binding = "TICKETS_KV"
+id = "c41d08b7eb5442729ec587b99b1f1e10"
+
+[[durable_objects.bindings]]
+name = "COORDINACION_TICKET"
+class_name = "CoordinacionTicket"
+
+[[migrations]]
+tag = "qa-coordinacion-ticket-v1"
+new_sqlite_classes = ["CoordinacionTicket"]
+
+# Sin registro de invocaciones ni trazas: podrían conservar cabeceras con credenciales.
+[observability]
+enabled = false
+
+[observability.logs]
+enabled = false
+persist = false
+invocation_logs = false
+
+[observability.traces]
+enabled = false
+persist = false
