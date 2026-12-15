@@ -21,22 +21,13 @@ test('un texto sobre estados de la incidencia conecta con como se lleva una', ()
   assert.ok(resultado.includes('Como se lleva una incidencia'), 'deberia traer ese fragmento');
 });
 
-test('un texto sobre versionado MSIX conecta con el fragmento de versionado', () => {
-  const resultado = recuperarConocimiento('no veo los cambios reflejados en el paquete MSIX de la Store');
-  assert.ok(resultado.includes('Versionado del paquete MSIX'), 'deberia traer el fragmento de versionado MSIX');
-});
-
-test('un texto sobre sync maestro-desktop devuelve el fragmento correspondiente', () => {
-  const resultado = recuperarConocimiento('el comando npm run sync no copia mis cambios al desktop');
-  assert.ok(resultado.includes('Relacion maestro <-> desktop'), 'deberia traer el fragmento de sync maestro-desktop');
-});
-
-test('un texto sobre testing conecta con el fragmento de validacion', () => {
-  const resultado = recuperarConocimiento('los tests de Playwright fallan por densidad de pantalla');
-  assert.ok(resultado.includes('Testing y validacion'), 'deberia traer el fragmento de testing y validacion');
-});
-
 test('un texto sin relacion no aporta conocimiento', () => {
   const resultado = recuperarConocimiento('xyz abc 123');
   assert.equal(resultado, '');
+});
+
+test('ninguna consulta devuelve documentacion interna de desarrollo', () => {
+  for (const texto of ['version del paquete MSIX en Partner Center', 'npm run sync maestro desktop', 'tests Playwright y axe-core en Android']) {
+    assert.doesNotMatch(recuperarConocimiento(texto), /MSIX|Partner Center|npm run|Playwright|adb |GitHub|repositorio/i, texto);
+  }
 });

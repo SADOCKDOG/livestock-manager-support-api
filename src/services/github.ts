@@ -221,21 +221,44 @@ export async function reemplazarEtiquetaDeEstado(
 /**
  * Anade un comentario al issue.
  */
-export async function comentarIssue(
-  env: Env,
-  numero: number,
-  texto: string,
-  antesDelPost?: () => Promise<boolean>,
-): Promise<boolean> {
-  const token = antesDelPost ? await tokenDeInstalacion(env) : undefined;
-  if (antesDelPost && !await antesDelPost()) return false;
-  const respuesta = await peticionGitHub(
-    env,
-    `/repos/${env.GITHUB_REPO_OWNER}/${env.GITHUB_REPO_NAME}/issues/${numero}/comments`,
-    { method: 'POST', body: JSON.stringify({ body: texto }), redirect: 'manual' },
-    token,
-  );
-  return respuesta.ok;
+export async function comentarIssue(env: Env, numero: number, texto: string): Promise<boolean> {
+  return (await enviarComentario(env, numero, texto)).ok;
+}
+
+function enviarComentario(env: Env, numero: number, texto: string, token?: string): Promise<Response> {
+  return peticionGitHub(env, `${rutaIssues(env)}/${numero}/comments`,
+    { method: 'POST', body: JSON.stringify({ body: texto }), redirect: 'manual' }, token);
+}
+
+/**
+ * Publica un mensaje que no se puede repetir a ciegas. «rechazado» garantiza que
+ * GitHub no lo creó; «incierto», que pudo crearlo y hay que comprobarlo antes.
+ */
+export async function publicarComentario(
+  env: Env, numero: number, texto: string, antesDelPost: () => Promise<void>,
+): Promise<'publicado' | 'rechazado' | 'incierto'> {
+  const token = await tokenDeInstalacion(env).catch(() => null);
+  if (!token) return 'rechazado';
+  await antesDelPost();
+  try {
+    const { ok, status } = await enviarComentario(env, numero, texto, token);
+    return ok ? 'publicado' : status < 500 ? 'rechazado' : 'incierto';
+  } catch {
+    return 'incierto';
+  }
+}
+
+/** Busca un comentario propio idéntico desde una fecha. Lanza si no puede comprobarlo. */
+export async function existeComentario(env: Env, numero: number, texto: string, desde: string): Promise<boolean> {
+  const igualar = (cuerpo: string) => cuerpo.replace(/\r\n/g, '\n').trim();
+  // Margen por la diferencia de reloj con GitHub, que además redondea a segundos.
+  const limite = Math.max(0, Date.parse(desde) - 5_000);
+  const respuesta = await peticionGitHub(env,
+    `${rutaIssues(env)}/${numero}/comments?per_page=100&since=${new Date(limite).toISOString()}`, { redirect: 'manual' });
+  if (!respuesta.ok) throw new Error('No se pudieron comprobar los comentarios');
+  const comentarios = (await respuesta.json()) as { body?: string; created_at?: string; user?: { type?: string } }[];
+  return comentarios.some(c => c.user?.type === 'Bot' && typeof c.body === 'string' &&
+    igualar(c.body) === igualar(texto) && Date.parse(c.created_at ?? '') >= limite);
 }
 
 /**

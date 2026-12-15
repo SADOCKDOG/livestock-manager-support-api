@@ -248,6 +248,7 @@ async function escenario(t: TestContext, opciones: {
   } as Env;
   const instancias = new Map<string, InstanceType<typeof CoordinacionTicket>>();
   const recibos = new Map<string, Map<string, unknown>>();
+  const alarmas = new Map<string, number>();
   env.COORDINACION_TICKET = {
     idFromName: (id: string) => id,
     get(id: string) {
@@ -264,6 +265,7 @@ async function escenario(t: TestContext, opciones: {
               }
             },
             async delete(clave: string) { return datos.delete(clave); },
+            async setAlarm(cuando: number) { alarmas.set(id, cuando); },
           } as DurableObjectStorage,
         }, env));
       }
@@ -335,6 +337,10 @@ async function escenario(t: TestContext, opciones: {
   return {
     solicitar, kv, valores, expiraciones, ttlEscrituras, expirar, llamarIA, github, issueCreado, crearBorrador, detalle, enviarWebhook, enviarEventoGitHub,
     pendientes, env, reiniciarCoordinador, recibos,
+    alarmas, sonarAlarma: (id: string) => {
+      env.COORDINACION_TICKET!.get(id as never);
+      return instancias.get(id)!.alarm();
+    },
   };
 }
 
@@ -416,38 +422,117 @@ test('recupera tras reinicio un alta incierta solo con el marcador exacto del re
   assert.equal((await banco.detalle(id)).titulo, 'Edición original');
   assert.equal(await new Almacen(banco.env.TICKETS_KV).contarTicketsDelDia(userId), 0);
   assert.equal(posts, 1);
-  assert.ok(!JSON.stringify([...banco.recibos.get(id)!]).includes('Edición original'));
+  // El contenido solo vive en la copia temporal; los recibos permanentes no lo llevan.
+  const permanentes = [...banco.recibos.get(id)!].filter(([clave]) => clave !== 'ficha-copia');
+  assert.ok(!JSON.stringify(permanentes).includes('Edición original'));
 });
 
-test('un comentario aplicado con PUT incierto se comprueba tras reinicio antes de admitir otra mutación', async (t) => {
+test('un PUT rechazado no bloquea el ticket ni pierde el comentario, y KV se repara después', async (t) => {
   const banco = await escenario(t);
   const id = await banco.crearBorrador();
   assert.equal((await banco.solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
   await Promise.all(banco.pendientes);
   const ficha = `ticket:${id}`;
-  const previa = await banco.kv.get(ficha, 'json');
   const guardar = banco.kv.put;
-  let dudoso = true;
+  let caido = true;
   t.mock.method(banco.kv, 'put', async (clave: string, valor: string) => {
-    await guardar(clave, valor);
-    if (dudoso && clave === ficha) { dudoso = false; throw new Error('Confirmación de KV interrumpida'); }
+    if (caido && clave === ficha) throw new Error('KV PUT failed: 503');
+    return guardar(clave, valor);
   });
-  const evento = (id: number) => ({ action: 'created', issue: { number: 123, state: 'open' },
-    comment: { id, user: { type: 'User' }, body: `Comentario sintético ${id}` } });
-  assert.equal((await banco.enviarEventoGitHub('issue_comment', evento(11))).status, 503);
+  const evento = (n: number) => ({ action: 'created', issue: { number: 123, state: 'open' },
+    comment: { id: n, user: { type: 'User' }, body: `Comentario sintético ${n}` } });
+  assert.equal((await banco.enviarEventoGitHub('issue_comment', evento(11))).status, 200);
   banco.reiniciarCoordinador(id);
-  const leer = banco.kv.get;
-  let atrasada = true;
-  t.mock.method(banco.kv, 'get', async (clave: string | string[], tipo?: string) =>
-    atrasada && clave === ficha ? structuredClone(previa) : leer(clave, tipo));
-  assert.equal((await banco.enviarEventoGitHub('issue_comment', evento(11))).status, 503);
-  assert.equal((await banco.enviarEventoGitHub('issue_comment', evento(12))).status, 503);
-  atrasada = false;
   assert.equal((await banco.enviarEventoGitHub('issue_comment', evento(11))).status, 200);
   assert.equal((await banco.enviarEventoGitHub('issue_comment', evento(12))).status, 200);
-  const respuestas = (await banco.detalle(id)).respuestas?.filter(r => r.autor === 'equipo');
-  assert.deepEqual(respuestas?.map(r => r.texto), ['Comentario sintético 11', 'Comentario sintético 12']);
+  assert.equal((await banco.solicitar(`/tickets/${id}/responder`, { texto: 'Respondo con KV caído.' })).status, 200);
+  await Promise.all(banco.pendientes);
+  const esperados = ['Comentario sintético 11', 'Comentario sintético 12', 'Respondo con KV caído.'];
+  const hilo = async () => (await banco.detalle(id)).respuestas?.filter(r => r.autor !== 'ia').map(r => r.texto);
+  assert.deepEqual(await hilo(), esperados);
+
+  assert.equal((await banco.kv.get(ficha, 'json')).respuestas, undefined, 'KV sigue atrasado');
+  await banco.sonarAlarma(id);
+  assert.ok(banco.alarmas.get(id)! > Date.now(), 'si KV sigue caído, se vuelve a intentar');
+  caido = false;
+  await banco.sonarAlarma(id);
+  assert.deepEqual((await banco.kv.get(ficha, 'json')).respuestas.map((r: { texto: string }) => r.texto), esperados);
 });
+
+test('la copia de la ficha se retira del coordinador cuando KV ya la tiene', async (t) => {
+  const banco = await escenario(t);
+  const id = await banco.crearBorrador();
+  assert.equal((await banco.solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(banco.pendientes);
+  await banco.sonarAlarma(id);
+  assert.ok(banco.recibos.get(id)!.has('ficha-copia'), 'se conserva mientras se propaga');
+  const despues = Date.now() + 11 * 60_000;
+  t.mock.method(Date, 'now', () => despues);
+  await banco.sonarAlarma(id);
+  assert.equal(banco.recibos.get(id)!.has('ficha-copia'), false);
+  assert.equal((await banco.detalle(id)).ticket_id, id);
+});
+
+test('responder tras un cierre reabre el issue aunque KV aún no liste ese cierre', async (t) => {
+  const banco = await escenario(t);
+  const id = await banco.crearBorrador();
+  assert.equal((await banco.solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(banco.pendientes);
+  const listar = banco.kv.list;
+  t.mock.method(banco.kv, 'list', async (opciones: Parameters<typeof listar>[0]) =>
+    opciones?.prefix?.startsWith('estado-inicial:') ? { keys: [], list_complete: true } : listar(opciones));
+  assert.equal((await banco.enviarEventoGitHub('issues', {
+    action: 'closed', issue: { number: 123, state: 'closed', closed_at: new Date().toISOString() }, sender: { type: 'User' },
+  })).status, 200);
+  assert.equal((await banco.detalle(id)).estado, 'resuelta');
+  const respuesta = await banco.solicitar(`/tickets/${id}/responder`, { texto: 'Sigue fallando.' });
+  assert.equal((await respuesta.json()).estado, 'revision');
+  const cambios = banco.github.mock.calls.filter(({ arguments: [url, init] }) =>
+    String(url).endsWith('/issues/123') && init?.method === 'PATCH');
+  assert.deepEqual(cambios.map(({ arguments: [, init] }) => JSON.parse(String(init?.body)).state), ['open']);
+  await Promise.all(banco.pendientes);
+  assert.equal((await banco.detalle(id)).estado, 'revision');
+});
+
+for (const caso of ['rechazo de GitHub', 'creado sin respuesta', 'no creado sin respuesta'] as const) {
+  test(`reenviar el mismo mensaje tras ${caso} no lo bloquea ni lo duplica`, async (t) => {
+    const banco = await escenario(t);
+    const id = await banco.crearBorrador();
+    assert.equal((await banco.solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+    await Promise.all(banco.pendientes);
+    const fetchLocal = globalThis.fetch;
+    const comentarios: { body: string; created_at: string; user: { type: string } }[] = [];
+    let fallar = true;
+    let posts = 0;
+    t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+      if (!new URL(url).pathname.endsWith('/comments')) return fetchLocal(url, init);
+      if (init?.method !== 'POST') return Response.json(comentarios);
+      const { body } = JSON.parse(String(init.body));
+      if (!body.includes('Mensaje único')) return fetchLocal(url, init);
+      posts++;
+      if (fallar && caso === 'rechazo de GitHub') return new Response(null, { status: 403 });
+      if (!fallar || caso === 'creado sin respuesta') {
+        comentarios.push({ body: body.replaceAll('\n', '\r\n'), created_at: new Date().toISOString(), user: { type: 'Bot' } });
+      }
+      if (fallar) throw new Error('Transporte interrumpido');
+      return Response.json({}, { status: 201 });
+    });
+    const enviar = () => banco.solicitar(`/tickets/${id}/responder`, { texto: 'Mensaje único' });
+    assert.equal((await enviar()).status, 502);
+    fallar = false;
+    if (caso === 'no creado sin respuesta') {
+      assert.equal((await enviar()).status, 503, 'GitHub aún podría estar creándolo');
+      assert.equal(posts, 1);
+      const despues = Date.now() + 61_000;
+      t.mock.method(Date, 'now', () => despues);
+    }
+    assert.equal((await enviar()).status, 200);
+    assert.equal(comentarios.length, 1);
+    assert.equal(posts, caso === 'creado sin respuesta' ? 1 : 2);
+    assert.equal((await banco.detalle(id)).respuestas?.filter(r => r.texto === 'Mensaje único').length, 1);
+    await Promise.all(banco.pendientes);
+  });
+}
 
 test('el recibo de aceptación sobrevive al reinicio y bloquea una réplica anterior al cierre', async (t) => {
   const banco = await escenario(t);
@@ -1161,9 +1246,12 @@ test('el eco de las etiquetas del alta no devuelve a enviada una incidencia ya a
   assert.equal((await detalle(id)).estado, 'analizada');
   // GitHub notifica una entrega por cada etiqueta puesta al crear el issue.
   const issue = { number: 123, state: 'open', labels: [{ name: 'estado:enviada' }, { name: 'severidad:baja' }] };
-  for (const [etiqueta, sender] of [['estado:enviada', 'Bot'], ['severidad:baja', 'Bot'], ['duplicada', 'User']]) {
+  for (const [action, etiqueta, sender] of [
+    ['labeled', 'estado:enviada', 'Bot'], ['labeled', 'severidad:baja', 'Bot'], ['labeled', 'duplicada', 'User'],
+    ['unlabeled', 'severidad:baja', 'User'], ['unlabeled', 'severidad:baja', 'Bot'],
+  ]) {
     const eco = await enviarEventoGitHub('issues', {
-      action: 'labeled', issue: { ...issue, updated_at: new Date(Date.now() + 5_000).toISOString() },
+      action, issue: { ...issue, updated_at: new Date(Date.now() + 5_000).toISOString() },
       label: { name: etiqueta }, sender: { type: sender },
     });
     assert.equal(eco.status, 200);
@@ -1172,7 +1260,7 @@ test('el eco de las etiquetas del alta no devuelve a enviada una incidencia ya a
   }
 });
 
-test('el detalle espera a la última ficha escrita y refleja la aceptación aunque KV vaya atrasado', async (t) => {
+test('el detalle sirve la última ficha escrita y refleja la aceptación aunque KV vaya atrasado', async (t) => {
   const { crearBorrador, solicitar, detalle, enviarEventoGitHub, kv, pendientes } = await escenario(t);
   const id = await crearBorrador();
   assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
@@ -1182,16 +1270,18 @@ test('el detalle espera a la última ficha escrita y refleja la aceptación aunq
   await Promise.all(pendientes);
 
   const leer = kv.get;
-  let obsoletas = 2;
   let confirmacionInvisible = false;
+  let recienCreada = true;
   t.mock.method(kv, 'get', async (clave: string | string[], tipo?: string) => {
-    if (clave === `ticket:${id}` && obsoletas-- > 0) return structuredClone(atrasada);
+    if (clave === `ticket:${id}`) return recienCreada ? null : structuredClone(atrasada);
     if (confirmacionInvisible && Array.isArray(clave) && clave.some(k => k.startsWith('resolucion-confirmada:'))) {
       return new Map(clave.map(k => [k, null]));
     }
     return leer(clave, tipo);
   });
-  assert.ok((await detalle(id)).respuestas?.some(r => r.texto === 'Sigue fallando al exportar.'));
+  for (recienCreada of [true, false]) {
+    assert.ok((await detalle(id)).respuestas?.some(r => r.texto === 'Sigue fallando al exportar.'));
+  }
 
   const cierre = new Date(Date.now() + 1_000).toISOString();
   assert.equal((await enviarEventoGitHub('issues', {

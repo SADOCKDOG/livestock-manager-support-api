@@ -3,6 +3,8 @@
 Esquema completo del almacenamiento en Cloudflare KV (`TICKETS_KV`) del Worker de soporte. Todos los valores se serializan como JSON salvo que se indique lo contrario como texto.
 
 > **Nota:** KV es de consistencia eventual. Sirve para el mapeo, pero como contador de rate limiting puede burlarse con peticiones en paralelo. Si eso llega a importar, el contador debería moverse a Durable Objects o D1.
+>
+> Para los tickets, el coordinador (`COORDINACION_TICKET`, un Durable Object por incidencia) es la memoria fuerte: guarda recibos, los últimos cambios de estado y, mientras KV se propaga, una copia de la última ficha (`ficha-copia`). Si una escritura en KV falla, la repite cada minuto; cuando KV ya la tiene y han pasado diez minutos, borra la copia. Al eliminar los datos de un usuario hay que contar también con esa copia.
 
 ## Claves de usuario
 

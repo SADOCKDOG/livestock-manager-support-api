@@ -21,6 +21,8 @@ import {
 import {
   cambiarAperturaDelIssue,
   comentarIssue,
+  existeComentario,
+  publicarComentario,
   marcadorTicket,
   FalloAntesDeCrearIssue,
   reemplazarEtiquetaDeEstado,
@@ -69,6 +71,9 @@ const CONFIRMACION_PENDIENTE = {
  * incidencia pase a atencion humana. A la tercera la maquina deja de decidir.
  */
 const UMBRAL_REABIERTAS = 3;
+
+/** Tras este margen, un comentario que GitHub no lista es que no llegó a crearse. */
+const MARGEN_ENVIO_INCIERTO_MS = 60_000;
 
 /** Monta el cuerpo del issue a partir del borrador ya validado. */
 function componerCuerpoIssue(
@@ -359,7 +364,7 @@ export async function confirmarAlta(c: ContextoCoordinado) {
   const coord = c.get('coord');
   const severidadElegida = cuerpo.severidad;
   if (severidadElegida !== undefined && !esSeveridad(severidadElegida)) return c.json({}, 400);
-  const almacen = new Almacen(c.env.TICKETS_KV);
+  const almacen = new Almacen(c.env.TICKETS_KV, coord);
   const confirmado = await almacen.obtenerTicketBase(ticketId).catch(() => undefined);
   if (confirmado === undefined) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
   if (confirmado) {
@@ -528,7 +533,7 @@ rutas.post('/:id/responder', requiereSesion, async (c) => {
 export async function responderTicket(c: ContextoCoordinado) {
   const { id, usuario, cuerpo: { texto } } = c.get('operacion');
   const coord = c.get('coord');
-  const almacen = new Almacen(c.env.TICKETS_KV);
+  const almacen = new Almacen(c.env.TICKETS_KV, coord);
   const base = await almacen.obtenerTicketBase(id);
   if (base?.user_id !== usuario.user_id) return c.json({ error: 'Incidencia no encontrada' }, 404);
   const ticket = await almacen.proyectarTicketConEstado(base);
@@ -536,7 +541,6 @@ export async function responderTicket(c: ContextoCoordinado) {
   if (ticket.github_issue_number === null) {
     return c.json({ error: 'Esta incidencia todavia no admite mensajes' }, 409);
   }
-  if (!await coord.fichaActual(base)) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
 
   const maximo = parseInt(c.env.MAX_MENSAJES_PER_DAY ?? '10', 10) || 10;
   const usados = await almacen.contarMensajesDelDia(usuario.user_id);
@@ -544,19 +548,25 @@ export async function responderTicket(c: ContextoCoordinado) {
     return c.json({ error: 'Has enviado demasiados mensajes hoy. Intentalo manana.' }, 429);
   }
 
-  let intento: string | null | undefined;
-  const publicado = await comentarIssue(
-    c.env,
-    ticket.github_issue_number,
-    comentarioDelUsuario(texto),
-    async () => {
-      intento = await coord.prepararRespuesta(texto);
-      return intento !== null;
-    },
-  ).catch(() => false);
-  if (intento === null) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
+  const comentario = comentarioDelUsuario(texto);
+  const { clave, desde } = await coord.intentoDeRespuesta(texto);
+  let publicado = false;
+  if (desde) {
+    // Un envío anterior quedó sin respuesta de GitHub: se comprueba antes de repetirlo.
+    const existe = await existeComentario(c.env, ticket.github_issue_number, comentario, desde).catch(() => undefined);
+    if (existe === undefined || (!existe && Date.now() - Date.parse(desde) < MARGEN_ENVIO_INCIERTO_MS)) {
+      return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
+    }
+    publicado = existe;
+  }
   if (!publicado) {
-    return c.json({ error: 'No se ha podido enviar el mensaje. Intentalo mas tarde.' }, 502);
+    const resultado = await publicarComentario(
+      c.env, ticket.github_issue_number, comentario, () => coord.anotarIntento(clave),
+    );
+    if (resultado === 'rechazado') await coord.terminarRespuesta(clave);
+    if (resultado !== 'publicado') {
+      return c.json({ error: 'No se ha podido enviar el mensaje. Intentalo mas tarde.' }, 502);
+    }
   }
 
   // Escribir en una incidencia dada por resuelta es decir «no, esto sigue
@@ -581,9 +591,8 @@ export async function responderTicket(c: ContextoCoordinado) {
   }
 
   const respuesta = { fecha: new Date().toISOString(), texto, autor: 'usuario' as const };
-  const marca = await coord.marcarEscritura();
-  const actualizado = await almacen.anadirRespuesta(id, respuesta, { estado }, base, marca);
-  if (intento) await coord.terminarRespuesta(intento);
+  const actualizado = await almacen.anadirRespuesta(id, respuesta, { estado }, base);
+  await coord.terminarRespuesta(clave);
   await almacen.incrementarMensajesDelDia(usuario.user_id);
 
   // El agente lee el hilo, contesta y, si la conversacion ya lo evidencia,
@@ -617,7 +626,7 @@ rutas.post('/:id/confirmar', requiereSesion, async (c) => {
 export async function aceptarResolucion(c: ContextoCoordinado) {
   const { id, usuario } = c.get('operacion');
   const coord = c.get('coord');
-  const almacen = new Almacen(c.env.TICKETS_KV);
+  const almacen = new Almacen(c.env.TICKETS_KV, coord);
   const base = await almacen.obtenerTicketBase(id);
   if (base?.user_id !== usuario.user_id) return c.json({ error: 'Incidencia no encontrada' }, 404);
   const ticket = await almacen.proyectarTicketConEstado(base);
@@ -627,7 +636,6 @@ export async function aceptarResolucion(c: ContextoCoordinado) {
     if (vigente) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
     return c.json({ error: 'Esta incidencia todavia no esta resuelta' }, 409);
   }
-  if (!vigente && !await coord.fichaActual(base)) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
   const aceptacion = vigente ?? await coord.guardarAceptacion(ticket);
   // El comprobante está vinculado al cierre que se aceptó, no al que devuelva una réplica posterior.
   const fecha = await almacen.confirmarResolucion({ ...ticket, cerrada_at: aceptacion.cierre }, aceptacion.fecha);
@@ -638,8 +646,6 @@ export async function aceptarResolucion(c: ContextoCoordinado) {
   }
   return c.json({ confirmada_at: fecha });
 }
-
-const ESPERAS_FICHA_MS = [150, 300, 600];
 
 /**
  * KV puede tardar hasta un minuto en propagar una escritura. El detalle se lee
@@ -664,14 +670,11 @@ rutas.get('/:id', requiereSesion, async (c) => {
 export async function leerDetalle(c: ContextoCoordinado) {
   const { id, usuario } = c.get('operacion');
   const coord = c.get('coord');
-  const almacen = new Almacen(c.env.TICKETS_KV);
+  const almacen = new Almacen(c.env.TICKETS_KV, coord);
   try {
-    let base = await almacen.obtenerTicketBase(id);
-    for (const espera of ESPERAS_FICHA_MS) {
-      if (!base || base.user_id !== usuario.user_id || await coord.fichaActual(base)) break;
-      await new Promise<void>(resolve => setTimeout(resolve, espera));
-      base = await almacen.obtenerTicketBase(id);
-    }
+    const base = await almacen.obtenerTicketBase(id);
+    // El alta ya se registró: que aún no se lea no significa que no exista.
+    if (!base && await coord.tieneRecibo('ficha-alta')) return responderDetalle(c, undefined);
     if (base?.user_id !== usuario.user_id) return responderDetalle(c, null);
     const ticket = await almacen.completarTicket(base);
     if (ticket.estado === 'resuelta' && !ticket.confirmada_at) {

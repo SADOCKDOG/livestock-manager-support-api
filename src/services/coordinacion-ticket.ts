@@ -2,6 +2,7 @@ import { Hono, type Context } from 'hono';
 import { aceptarResolucion, confirmarAlta, leerDetalle, responderTicket } from '../routes/tickets';
 import { aplicarEventoCoordinado } from '../routes/webhooks';
 import { crearIssue, FalloAntesDeCrearIssue, reconciliarIssue, type DatosIssue } from './github';
+import type { CambioDeEstado, RegistroDeTicket, TicketBase } from './storage';
 import type { Env, Plataforma, Ticket, Variables } from '../types';
 
 export type ResultadoAlta = { tipo: 'creada' | 'existente'; numeroIssue: number } | { tipo: 'pendiente' };
@@ -32,8 +33,15 @@ export async function huella(valor: unknown): Promise<string> {
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-/** Un objeto privado por ticket. Solo persiste recibos, fechas, huellas e identificadores. */
-export class CoordinacionTicket {
+const REPARAR_MS = 60_000;
+const CONSERVAR_COPIA_MS = 10 * 60_000;
+const MAX_CAMBIOS = 50;
+
+/**
+ * Un objeto privado por ticket. Persiste recibos, fechas, huellas e
+ * identificadores y, solo mientras KV se propaga, una copia de la última ficha.
+ */
+export class CoordinacionTicket implements RegistroDeTicket {
   private cola: Promise<void> = Promise.resolve();
   private estado: Pick<DurableObjectState, 'storage' | 'waitUntil'>;
   private env: Env;
@@ -115,38 +123,67 @@ export class CoordinacionTicket {
     return { tipo: 'creada', numeroIssue };
   }
 
-  async fichaActual(ficha: { ticket_id: string; mutacion_id?: string }): Promise<boolean> {
+  /** La ficha que devuelve KV, salvo que sea anterior a la última escrita aquí. */
+  async fichaVigente(enKv: TicketBase | null): Promise<TicketBase | null> {
     const marca = await this.estado.storage.get<string>('ficha');
-    return !marca || ficha.mutacion_id === marca;
+    if (!marca || enKv?.mutacion_id === marca) return enKv;
+    return await this.estado.storage.get<TicketBase>('ficha-copia') ?? enKv;
   }
 
-  async marcarEscritura(): Promise<string> {
-    const marca = crypto.randomUUID();
-    await this.estado.storage.put('ficha', marca);
-    return marca;
+  /** La ficha y los recibos de su operación se guardan juntos o no se guardan. */
+  async guardarFicha(ficha: TicketBase, recibos: Record<string, string> = {}): Promise<void> {
+    await this.estado.storage.put({ ...recibos, ficha: ficha.mutacion_id, 'ficha-copia': ficha });
+    await this.estado.storage.setAlarm(Date.now() + REPARAR_MS);
   }
 
-  async prepararRespuesta(texto: string): Promise<string | null> {
+  async cambiosDeEstado(): Promise<CambioDeEstado[]> {
+    return await this.estado.storage.get<CambioDeEstado[]>('cambios') ?? [];
+  }
+
+  async anotarCambioDeEstado(cambio: CambioDeEstado): Promise<void> {
+    const cambios = await this.cambiosDeEstado();
+    if (cambios.some(c => c.fecha === cambio.fecha && c.estado === cambio.estado)) return;
+    await this.estado.storage.put('cambios', [...cambios, cambio].sort((x, y) => x.fecha - y.fecha).slice(-MAX_CAMBIOS));
+  }
+
+  /** Repite en KV una ficha que no llegó y retira la copia cuando ya no hace falta. */
+  alarm(): Promise<void> {
+    const tarea = this.cola.then(async () => {
+      const almacen = this.estado.storage;
+      const copia = await almacen.get<TicketBase>('ficha-copia');
+      if (!copia) return;
+      const clave = `ticket:${copia.ticket_id}`;
+      const enKv = await this.env.TICKETS_KV.get<TicketBase>(clave, 'json').catch(() => null);
+      const retirar = Date.parse(copia.updated_at) + CONSERVAR_COPIA_MS;
+      if (enKv?.mutacion_id === copia.mutacion_id) {
+        if (Date.now() >= retirar) await almacen.delete('ficha-copia');
+        else await almacen.setAlarm(retirar);
+        return;
+      }
+      await this.env.TICKETS_KV.put(clave, JSON.stringify(copia)).catch(() => undefined);
+      await almacen.setAlarm(Date.now() + REPARAR_MS);
+    });
+    this.cola = tarea.catch(() => undefined);
+    return tarea;
+  }
+
+  /** Momento en que se intentó publicar este texto sin conocer aún el resultado. */
+  async intentoDeRespuesta(texto: string): Promise<{ clave: string; desde?: string }> {
     const clave = `respuesta:${await huella(texto)}`;
-    return await this.reservar(clave) ? clave : null;
+    const desde = await this.estado.storage.get<string | true>(clave);
+    return { clave, desde: desde === true ? new Date(0).toISOString() : desde };
+  }
+
+  async anotarIntento(clave: string): Promise<void> {
+    await this.estado.storage.put(clave, new Date().toISOString());
   }
 
   async terminarRespuesta(clave: string): Promise<void> {
     await this.estado.storage.delete(clave);
   }
 
-  async estadoComentario(id: number): Promise<'pendiente' | 'aplicado' | undefined> {
-    return this.estado.storage.get(`comentario:${id}`);
-  }
-
-  async reservarComentario(id: number): Promise<string> {
-    const marca = crypto.randomUUID();
-    await this.estado.storage.put({ ficha: marca, [`comentario:${id}`]: 'pendiente' });
-    return marca;
-  }
-
-  async terminarComentario(id: number): Promise<void> {
-    await this.estado.storage.put(`comentario:${id}`, 'aplicado');
+  async comentarioAplicado(id: number): Promise<boolean> {
+    return await this.estado.storage.get(`comentario:${id}`) === 'aplicado';
   }
 
   async entregaAplicada(entrega: string): Promise<boolean> {

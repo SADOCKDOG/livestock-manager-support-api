@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { createHmac, generateKeyPairSync } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -9,7 +9,8 @@ import { SignJWT } from 'jose';
 
 const raiz = fileURLToPath(new URL('../', import.meta.url));
 const opcionesBundle = { absWorkingDir: raiz, bundle: true, platform: 'browser', format: 'esm', write: false } as const;
-const lectorReversion = 'f9d19048ce0f0b7425ab4c6ac1a06030e3a7321b'; // main legado, sin checkout
+// Copia de src/services/storage.ts en f9d1904, el lector anterior al coordinador.
+const lectorReversion = new URL('./fixtures/storage-legado-f9d1904.ts.txt', import.meta.url);
 async function cargarAlmacen(contents: string) {
   const { outputFiles } = await build({ ...opcionesBundle, stdin: { contents, resolveDir: raiz, loader: 'ts' } });
   const mod = await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString('base64')}`);
@@ -110,7 +111,7 @@ test('Miniflare: el binding privado real serializa entregas y conserva las proye
     assert.ok(detalle.respuestas.every(r => !Object.hasOwn(r, 'github_comment_id')));
     assert.deepEqual(tickets.map(t => [t.ticket_id, t.estado, t.cerrada_at, t.respuestas]), [[id, 'resuelta', cierre, 2]]);
 
-    const fuente = execFileSync('git', ['show', `${lectorReversion}:src/services/storage.ts`], { cwd: raiz, encoding: 'utf8' });
+    const fuente = readFileSync(lectorReversion, 'utf8');
     const Lector = await cargarAlmacen(fuente.replaceAll("'../types'", "'./src/types'"));
     const legado = new Lector(kv);
     assert.deepEqual(await legado.listarTicketsDeUsuario(user_id), [], 'el índice individual no alimenta el listado legado');

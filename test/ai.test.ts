@@ -76,7 +76,7 @@ test('usa el modelo y contrato del adaptador en borrador y primera respuesta', a
 
   assert.equal(invocaciones.length, 2);
   for (const invocacion of invocaciones) {
-    assert.equal(invocacion.modelo, '@cf/meta/llama-3.3-70b-instruct-fp8-fast');
+    assert.equal(invocacion.modelo, '@cf/mistralai/mistral-small-3.1-24b-instruct');
     assert.equal(Object.hasOwn(invocacion.entrada, 'chat_template_kwargs'), false);
   }
 });
@@ -88,4 +88,58 @@ test('devuelve respuesta vacía para una forma inesperada', async () => {
     hilo,
   );
   assert.deepEqual(resultado, { texto: null, resuelta: false });
+});
+
+test('los tres usos reciben siempre los hechos de la app y nada interno de desarrollo', async () => {
+  const sistemas: string[] = [];
+  const ai = { async run(_m: string, e: { messages: { content: string }[] }) {
+    sistemas.push(e.messages[0]!.content);
+    return { response: JSON.stringify({ titulo: 'T', descripcion: 'D', resumen: 'R', comprobaciones: ['Abre la ficha.'], resuelta: false }) };
+  } } as never;
+  const texto = '¿Con qué cuenta entro en la versión de la Microsoft Store para pasar las vacas al móvil? Sale en GitHub y en el paquete MSIX.';
+  const borrador = await estructurarReporte(ai, ticketId, texto, { plataforma: 'windows' });
+  await redactarRespuestaInicial(ai, { ...borrador, descripcion: texto }, { plataforma: 'windows' });
+  await redactarRespuestaSeguimiento(ai, ticketId, [{ autor: 'usuario', texto }]);
+  assert.equal(sistemas.length, 3);
+  for (const sistema of sistemas) {
+    assert.match(sistema, /No hay cuenta de usuario ni sincronizacion/);
+    assert.match(sistema, /NUNCA sugieras desinstalar/);
+    assert.doesNotMatch(sistema, /MSIX|GitHub|npm run|Partner Center|adb |tauri/i);
+  }
+});
+
+test('un consejo que borraría los datos nunca llega al usuario', async () => {
+  const peligrosos = [
+    'Desinstala la app y vuelve a instalarla.', 'Prueba a reinstalar la aplicación.', 'Borra los datos de la app en Ajustes.',
+    'Limpia la caché de la aplicación.', 'Restablece el móvil de fábrica.', 'Elimina la app y descárgala otra vez.',
+    'Borra el pesaje que se queda cargando.', 'Bórralo y créalo de nuevo.',
+  ];
+  const seguros = ['Cierra la app y vuelve a abrirla.', 'Comprueba que tienes la última versión instalada.', 'Reinicia el móvil.',
+    'Mira si aparecen los datos de otros meses.', 'Comprueba si el filtro de fechas está limpio.'];
+  for (const consejo of peligrosos) {
+    const salida = JSON.stringify({ resumen: 'No se guarda el pesaje.', comprobaciones: [consejo, 'Abre la ficha del animal.'], resuelta: false });
+    const inicial = await redactarRespuestaInicial(proveedor(salida), { ticket_id: ticketId, titulo: 'T', descripcion: 'D', pasos_reproduccion: [], severidad: 'media' }, {});
+    assert.ok('valor' in inicial && !inicial.valor.includes(consejo) && inicial.valor.includes('Abre la ficha'), consejo);
+    assert.ok(!(await redactarRespuestaSeguimiento(proveedor(salida), ticketId, hilo)).texto?.includes(consejo), consejo);
+  }
+  const salida = JSON.stringify({ resumen: 'R', comprobaciones: seguros.slice(0, 4), resuelta: false });
+  for (const consejo of seguros.slice(0, 4)) assert.ok((await redactarRespuestaSeguimiento(proveedor(salida), ticketId, hilo)).texto?.includes(consejo), consejo);
+  const solo = JSON.stringify({ resumen: 'R', comprobaciones: [peligrosos[0]], resuelta: false });
+  assert.deepEqual(await redactarRespuestaInicial(proveedor(solo), { ticket_id: ticketId, titulo: 'T', descripcion: 'D', pasos_reproduccion: [], severidad: 'media' }, {}), { categoria: 'sin_analisis_util' });
+});
+
+test('un resumen que da datos por perdidos o manda borrar se descarta y se reintenta', async () => {
+  const borrador = { ticket_id: ticketId, titulo: 'T', descripcion: 'D', pasos_reproduccion: [], severidad: 'alta' as const };
+  for (const frase of ['Si los has perdido, no hay forma de recuperarlos.', 'Los pesajes no se pueden recuperar.', 'Son datos irrecuperables.', 'Bórralo y vuélvelo a crear.', 'Reinstala la app.']) {
+    let llamadas = 0;
+    const ai = { run: async () => ({ response: JSON.stringify({
+      resumen: llamadas++ % 2 ? 'Han desaparecido los pesajes de noviembre.' : frase, comprobaciones: ['Mira otros meses.'], resuelta: false,
+    }) }) } as never;
+    const inicial = await redactarRespuestaInicial(ai, borrador, {});
+    assert.ok('valor' in inicial && inicial.valor.startsWith('Han desaparecido'), frase);
+    assert.match((await redactarRespuestaSeguimiento(ai, ticketId, hilo)).texto ?? '', /^Han desaparecido/, frase);
+    assert.equal(llamadas, 4);
+  }
+  const normal = JSON.stringify({ resumen: 'Al borrar un animal, la app se cierra y no se puede abrir el informe.', comprobaciones: ['Abre otro informe.'], datos_que_faltan: [] });
+  assert.ok('valor' in await redactarRespuestaInicial(proveedor(normal), borrador, {}));
 });

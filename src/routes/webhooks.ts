@@ -201,12 +201,13 @@ rutas.post('/github', async (c) => {
   const etiquetado = evento === 'issues' && payload.action === 'labeled' && payload.issue?.state === 'open';
   const estadoDeEtiqueta = etiquetado && etiqueta ? ETIQUETA_A_ESTADO[etiqueta] : undefined;
   const estadoDelEvento = estadoDeEtiqueta ?? estadoDesdePayload(payload, evento);
-  // Al crear el issue, GitHub notifica cada etiqueta inicial. Ese eco, igual que
-  // poner una etiqueta ajena al estado, no es una devolución a «enviada»: si se
-  // registrara, taparía el análisis que el agente acaba de guardar.
-  const ecoDelAlta = estadoDelEvento === 'enviada' && etiquetado &&
-    (estadoDeEtiqueta === undefined || payload.sender?.type === 'Bot');
-  const estado = ecoDelAlta ? null : estadoDelEvento;
+  // Poner o quitar una etiqueta ajena al estado no dice nada del estado. Y al crear
+  // el issue, GitHub notifica cada etiqueta inicial: si ese eco de la propia App se
+  // registrara como vuelta a «enviada», taparía el análisis recién guardado.
+  const cambiaEtiqueta = evento === 'issues' && (payload.action === 'labeled' || payload.action === 'unlabeled');
+  const etiquetaAjena = cambiaEtiqueta && etiqueta !== undefined && !Object.hasOwn(ETIQUETA_A_ESTADO, etiqueta);
+  const ecoDelAlta = cambiaEtiqueta && estadoDelEvento === 'enviada' && payload.sender?.type === 'Bot';
+  const estado = etiquetaAjena || ecoDelAlta ? null : estadoDelEvento;
   const respuesta = respuestaDesdePayload(payload, evento);
   const cambiaEstado = evento === 'issues' && ['labeled', 'unlabeled', 'closed', 'reopened'].includes(payload.action ?? '');
   if (!respuesta && (!estado || !cambiaEstado)) return c.json({ ok: true, ignorado: 'sin cambios' });
@@ -241,30 +242,24 @@ rutas.post('/github', async (c) => {
 export async function aplicarEventoCoordinado(c: ContextoCoordinado) {
   const { id, cuerpo: { numero, cambios, reapertura } } = c.get('operacion');
   const coord = c.get('coord');
-  const almacen = new Almacen(c.env.TICKETS_KV);
+  const almacen = new Almacen(c.env.TICKETS_KV, coord);
   const base = await almacen.obtenerTicketBase(id);
   if (!base || base.github_issue_number !== numero) return c.json({ ok: true, ignorado: 'issue sin ticket' });
 
   const comentario: number | undefined = cambios.respuesta?.github_comment_id;
-  let marca: string | undefined;
   if (comentario !== undefined) {
-    const recibo = await coord.estadoComentario(comentario);
-    if (recibo === 'aplicado') return c.json({ ok: true, ignorado: 'comentario duplicado' });
-    if (!await coord.fichaActual(base)) return c.json({ error: 'La ficha todavía no está actualizada.' }, 503);
-    if (base.respuestas?.some(r => r.github_comment_id === comentario)) {
-      await coord.terminarComentario(comentario);
+    if (await coord.comentarioAplicado(comentario) || base.respuestas?.some(r => r.github_comment_id === comentario)) {
       return c.json({ ok: true, ignorado: 'comentario duplicado' });
     }
-    if (recibo === 'pendiente') return c.json({ error: 'No se pudo comprobar la escritura del comentario.' }, 503);
-    marca = await coord.reservarComentario(comentario);
   } else if (await coord.entregaAplicada(cambios.entrega)) {
     return c.json({ ok: true, ignorado: 'entrega duplicada' });
   }
 
-  const ticket = await almacen.aplicarEventoDeIssue(numero, cambios, base, marca);
+  const ticket = await almacen.aplicarEventoDeIssue(numero, cambios, base,
+    // Con la ficha en la misma escritura, el comentario ni se pierde ni se duplica.
+    comentario === undefined ? undefined : { [`comentario:${comentario}`]: 'aplicado' });
   if (!ticket) return c.json({ ok: true, ignorado: 'issue sin ticket' });
-  if (comentario !== undefined) await coord.terminarComentario(comentario);
-  else await coord.terminarEntrega(cambios.entrega, reapertura);
+  if (comentario === undefined) await coord.terminarEntrega(cambios.entrega, reapertura);
   return c.json({ ok: true, ticket_id: ticket.ticket_id, estado: ticket.estado, respuestas: (ticket.respuestas ?? []).length });
 }
 

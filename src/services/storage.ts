@@ -47,8 +47,30 @@ interface ResultadoAnalisis {
   respuesta: RespuestaTicket;
 }
 
-type TicketBase = Ticket & { mutacion_id?: string; enviada_manual?: true; analisis_desde?: string; estado_desde?: number };
-type CambioDeEstado = { estado: EstadoTicket; fecha: number };
+export type TicketBase = Ticket & { mutacion_id?: string; enviada_manual?: true; analisis_desde?: string; estado_desde?: number };
+export type CambioDeEstado = { estado: EstadoTicket; fecha: number };
+
+/**
+ * Memoria fuerte de un ticket, que aporta su coordinador. KV puede devolver
+ * durante un rato la versión anterior; quien muta un ticket decide con esto.
+ */
+export interface RegistroDeTicket {
+  fichaVigente(enKv: TicketBase | null): Promise<TicketBase | null>;
+  guardarFicha(ficha: TicketBase, recibos?: Record<string, string>): Promise<void>;
+  cambiosDeEstado(): Promise<CambioDeEstado[]>;
+  anotarCambioDeEstado(cambio: CambioDeEstado): Promise<void>;
+}
+
+/** Une los cambios ya visibles en KV con los que conoce el coordinador. */
+function unirCambios(enKv: CambioDeEstado[], propios: CambioDeEstado[]): CambioDeEstado[] {
+  const porFecha = new Map<number, EstadoTicket>();
+  for (const { estado, fecha } of [...enKv, ...propios]) {
+    const previo = porFecha.get(fecha);
+    // Igual que en KV: una fecha idéntica conserva el estado más avanzado.
+    if (!previo || RANGO_ESTADO[estado] > RANGO_ESTADO[previo]) porFecha.set(fecha, estado);
+  }
+  return [...porFecha].map(([fecha, estado]) => ({ estado, fecha })).sort((a, b) => b.fecha - a.fecha);
+}
 
 export interface ConfirmacionPendiente {
   ticket: Ticket & { github_issue_number: number; descripcion: string; pasos_reproduccion: string[] };
@@ -189,7 +211,7 @@ async function reintentarEscritura(escribir: () => Promise<void>): Promise<void>
 }
 
 export class Almacen {
-  constructor(private kv: KVNamespace) {}
+  constructor(private kv: KVNamespace, private registro?: RegistroDeTicket) {}
 
   // --- Usuarios -------------------------------------------------------------
 
@@ -262,7 +284,21 @@ export class Almacen {
 
   async guardarTicket(ticket: Ticket): Promise<void> {
     const ficha: TicketBase = { ...ticket, analisis_desde: new Date().toISOString() };
+    if (this.registro) ficha.mutacion_id = crypto.randomUUID();
     await reintentarEscritura(() => this.kv.put(`ticket:${ticket.ticket_id}`, JSON.stringify(ficha)));
+    await this.registro?.guardarFicha(ficha);
+  }
+
+  /**
+   * Con registro, la ficha queda a salvo antes de tocar KV: si KV falla, la
+   * mutación no se pierde ni bloquea las siguientes, y el coordinador la repite.
+   */
+  private async escribirFicha(ticket: TicketBase, recibos?: Record<string, string>): Promise<void> {
+    const escribir = () => this.kv.put(`ticket:${ticket.ticket_id}`, JSON.stringify(ticket));
+    if (!this.registro) return escribir();
+    ticket.mutacion_id = crypto.randomUUID();
+    await this.registro.guardarFicha(ticket, recibos);
+    await escribir().catch(() => undefined);
   }
 
   async guardarConfirmacionPendiente(confirmacion: ConfirmacionPendiente): Promise<void> {
@@ -292,8 +328,16 @@ export class Almacen {
     });
   }
 
-  obtenerTicketBase(ticketId: string): Promise<TicketBase | null> {
-    return this.kv.get<TicketBase>(`ticket:${ticketId}`, 'json');
+  async obtenerTicketBase(ticketId: string): Promise<TicketBase | null> {
+    const leer = () => this.kv.get<TicketBase>(`ticket:${ticketId}`, 'json');
+    if (!this.registro) return leer();
+    try {
+      return await this.registro.fichaVigente(await leer());
+    } catch (error) {
+      const propia = await this.registro.fichaVigente(null);
+      if (propia) return propia;
+      throw error;
+    }
   }
 
   private async guardarReservaVencida(ticket: TicketBase): Promise<ResultadoAnalisis | null> {
@@ -315,6 +359,7 @@ export class Almacen {
     const prefijo = prefijoCambiosDeEstado(ticket.user_id);
     const id = encodeURIComponent(ticket.ticket_id);
     const clave = `${prefijo}${id}:${orden}:${entrega}:${cambio.estado}`;
+    await this.registro?.anotarCambioDeEstado(cambio);
     // Repetir una entrega escribe la misma clave y nunca el valor de la ficha.
     await reintentarEscritura(async () => {
       if ((await this.kv.get(clave, 'text')) !== '1') await this.kv.put(clave, '1');
@@ -363,7 +408,8 @@ export class Almacen {
 
   private async leerCambiosDelTicket(ticket: TicketBase): Promise<CambioDeEstado[]> {
     const cambios = await this.leerCambiosDeEstado(ticket.user_id, [ticket]);
-    return cambios.get(ticket.ticket_id) ?? [];
+    const enKv = cambios.get(ticket.ticket_id) ?? [];
+    return this.registro ? unirCambios(enKv, await this.registro.cambiosDeEstado()) : enKv;
   }
 
   private async agregarResultadoAnalisis(ticket: TicketBase): Promise<Ticket> {
@@ -502,7 +548,7 @@ export class Almacen {
       respuesta?: RespuestaTicket;
     },
     base?: TicketBase,
-    marca?: string,
+    recibos?: Record<string, string>,
   ): Promise<Ticket | null> {
     const ticketId = base?.ticket_id ?? await this.obtenerIdPorIssue(numeroIssue);
     if (!ticketId) return null;
@@ -546,8 +592,7 @@ export class Almacen {
     ticket.respuestas = [...(ticket.respuestas ?? []), cambios.respuesta].slice(-50);
 
     ticket.updated_at = new Date().toISOString();
-    if (marca) ticket.mutacion_id = marca;
-    await this.kv.put(`ticket:${ticketId}`, JSON.stringify(ticket));
+    await this.escribirFicha(ticket, recibos);
     // La lectura del análisis no invalida un webhook ya aplicado.
     return this.agregarResultadoAnalisis(ticket).catch(() => ticket);
   }
@@ -564,7 +609,6 @@ export class Almacen {
     respuesta: RespuestaTicket,
     cambios: { estado?: EstadoTicket } = {},
     base?: TicketBase,
-    marca?: string,
   ): Promise<Ticket | null> {
     const ticket = base ?? await this.obtenerTicketBase(ticketId);
     if (!ticket) return null;
@@ -583,8 +627,7 @@ export class Almacen {
       }
     }
     ticket.updated_at = new Date().toISOString();
-    if (marca) ticket.mutacion_id = marca;
-    await this.kv.put('ticket:' + ticketId, JSON.stringify(ticket));
+    await this.escribirFicha(ticket);
     return this.agregarResultadoAnalisis(ticket).catch(() => ticket);
   }
 

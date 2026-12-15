@@ -18,9 +18,13 @@ import { esSeveridad, type BorradorTicket, type ContextoApp } from '../types.ts'
 import { limpiarTexto, normalizarPasos, normalizarTexto, normalizarTitulo, LIMITES } from '../utils/sanitize.ts';
 import { recuperarConocimiento } from './conocimiento.ts';
 
-// Modelo de Workers AI usado para estructurar el borrador y redactar la
-// primera respuesta. La extracción y validación JSON se mantienen en el Worker.
-const MODELO = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+// Modelo de Workers AI para el borrador y las respuestas. Elegido el 2026-12-15
+// comparando los mismos casos con los modelos vigentes: respeta los hechos, es
+// breve y responde en unos 2 s. El anterior, Nemotron 3, fue retirado por
+// Cloudflare el 2026-11-20 y cada llamada fallaba: al cambiarlo, comprobar que el
+// catálogo no le pone fecha de retirada. GPT-OSS 120B se descartó por aconsejar
+// desinstalar la app, que borra los datos de la explotación.
+const MODELO = '@cf/mistralai/mistral-small-3.1-24b-instruct';
 const MAX_INTENTOS = 2;
 // Dos intentos dejan margen para persistir la primera respuesta en waitUntil.
 const TIMEOUT_INFERENCIA_MS = 10_000;
@@ -73,6 +77,41 @@ async function generarConReintentos<T>(
     }
   }
   return { categoria };
+}
+
+/**
+ * Van siempre, no por búsqueda: si el modelo no los recibe, se inventa una cuenta
+ * y una sincronización que la app no tiene.
+ */
+const HECHOS = `
+
+HECHOS DE LA APP (siempre ciertos; no los contradigas):
+- Cada dispositivo guarda sus propios datos. No hay cuenta de usuario ni sincronizacion entre el ordenador y el movil: lo que se registra en uno no aparece en el otro.
+- La app funciona sin internet. Solo el soporte necesita conexion.
+- El estado Resuelta es una propuesta del equipo; la incidencia solo se cierra cuando el usuario confirma que le funciona.
+
+Reglas que siguen de esos hechos:
+- SOLO si el usuario echa en falta en un dispositivo lo que registro en otro, explicale al principio del resumen que cada dispositivo guarda sus propios datos. En los demas casos no menciones estos hechos.
+- Si le han desaparecido datos, no digas que estan perdidos ni que no se pueden recuperar: no lo sabes. Lo revisara el equipo.
+- No sugieras iniciar sesion, usar la misma cuenta ni sincronizar.
+- Para problemas dentro de la app, no culpes a la conexion ni pidas comprobar internet.
+- NUNCA sugieras desinstalar o reinstalar la app, borrar sus datos o su cache, borrar o volver a crear ningun registro, ni restablecer el dispositivo.`;
+
+/** Última barrera: un consejo así, aunque el modelo lo dé, haría perder la explotación. */
+const CONSEJO_DESTRUCTIVO =
+  /\b(des|re)instal|\b(borr|elimin|limpi|vaci)\w*\b.{0,30}\b(datos|cach[eé]|almacenamiento|app|aplicaci[oó]n)\b|\b(restablec|restaur|resete|formate)\w*\b.{0,30}\b(dispositivo|m[oó]vil|tel[eé]fono|f[aá]brica|app|aplicaci[oó]n)\b/i;
+
+// En una comprobación, cualquier orden de borrar. En el resumen solo la dirigida
+// al usuario: «al borrar un animal se cierra» puede ser la propia incidencia.
+const ORDEN_DE_BORRAR = /\b(b[oó]rr[ae]|elim[ií]n[ae])(r|r?l[oa]s?)?\b/i;
+const RESUMEN_PELIGROSO = /\b(b[oó]rra|elim[ií]na|(des|re)inst[aá]la)l[oa]s?\b|\b(des|re)inst[aá]la la (app|aplicaci[oó]n)\b/i;
+
+/** El asistente no puede saberlo, y quien lo lee puede dar por perdida su explotación. */
+const PERDIDA_DEFINITIVA =
+  /\b(no hay (forma|manera|modo)|no (se|los|las|lo|la) (pueden?|podr[aá]n?)|no (es|ser[aá]) posible|imposible)\b.{0,25}\brecuper|\birrecuperabl/i;
+
+function sinConsejosDestructivos(comprobaciones: string[]): string[] {
+  return comprobaciones.filter(c => !CONSEJO_DESTRUCTIVO.test(c) && !ORDEN_DE_BORRAR.test(c) && !PERDIDA_DEFINITIVA.test(c));
 }
 
 const INSTRUCCIONES = `Eres el clasificador de incidencias de Livestock Manager, una app de gestion ganadera.
@@ -196,7 +235,7 @@ export async function estructurarReporte(
   ].join('\n');
 
   const resultado = await generarConReintentos(ticketId, 'borrador', async () => {
-    return extraerJSON(await llamarProveedor(ai, mensaje, INSTRUCCIONES));
+    return extraerJSON(await llamarProveedor(ai, mensaje, INSTRUCCIONES + HECHOS));
   });
   if ('categoria' in resultado) {
     registrarResultadoIA(ticketId, 'borrador', 'reserva', resultado.categoria);
@@ -293,7 +332,7 @@ function limpiarLista(entrada: unknown, maximo: number): string[] {
 function compilarInstrucciones(base: string, texto: string): string {
   const conocimiento = recuperarConocimiento(texto);
   const cierre = '\n\nImportante: sigues respondiendo SOLO con el JSON pedido arriba.';
-  return base + (conocimiento ? conocimiento : '') + cierre;
+  return base + HECHOS + conocimiento + cierre;
 }
 
 /**
@@ -370,9 +409,12 @@ export async function redactarRespuestaSeguimiento(
   ].join('\n');
 
   const instrucciones = compilarInstrucciones(INSTRUCCIONES_SEGUIMIENTO, mensaje);
-  const resultado = await generarConReintentos(ticketId, 'seguimiento', async () => (
-    extraerJSON(await llamarProveedor(ai, mensaje, instrucciones))
-  ));
+  const resultado = await generarConReintentos(ticketId, 'seguimiento', async () => {
+    const bruto = extraerJSON(await llamarProveedor(ai, mensaje, instrucciones));
+    const resumen = limpiarTexto(bruto.resumen, LIMITES.causa);
+    if (PERDIDA_DEFINITIVA.test(resumen) || RESUMEN_PELIGROSO.test(resumen)) throw new ErrorDeIA('sin_analisis_util');
+    return bruto;
+  });
   if ('categoria' in resultado) {
     registrarResultadoIA(ticketId, 'seguimiento', 'fallido', resultado.categoria);
     return { texto: null, resuelta: false };
@@ -380,7 +422,7 @@ export async function redactarRespuestaSeguimiento(
 
   const bruto = resultado.valor;
   const resumen = limpiarTexto(bruto.resumen, LIMITES.causa);
-  const comprobaciones = limpiarLista(bruto.comprobaciones, 4);
+  const comprobaciones = sinConsejosDestructivos(limpiarLista(bruto.comprobaciones, 4));
   // Solo se propone el cierre si el resumen es util y el modelo lo afirma con
   // true literal; cualquier otra cosa (string, ausente) es un no.
   const resuelta = Boolean(resumen) && bruto.resuelta === true;
@@ -436,7 +478,8 @@ export async function redactarRespuestaInicial(
   return generarConReintentos(borrador.ticket_id, 'primera_respuesta', async () => {
     const bruto = extraerJSON(await llamarProveedor(ai, mensaje, instrucciones));
     const resumen = normalizarTexto(bruto.resumen, LIMITES.causa);
-    const comprobaciones = normalizarPasos(bruto.comprobaciones).slice(0, 4);
+    if (PERDIDA_DEFINITIVA.test(resumen) || RESUMEN_PELIGROSO.test(resumen)) throw new ErrorDeIA('sin_analisis_util');
+    const comprobaciones = sinConsejosDestructivos(normalizarPasos(bruto.comprobaciones)).slice(0, 4);
     if (!resumen || !comprobaciones.length) throw new ErrorDeIA('sin_analisis_util');
 
     const partes = [resumen, '', 'Mientras tanto, puedes comprobar esto:'];

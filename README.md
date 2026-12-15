@@ -10,7 +10,7 @@ Repo independiente de `LIVESTOCK-MANAGER` y `livestock-desktop`: no comparte his
 
 - **Runtime**: Cloudflare Workers
 - **Almacenamiento**: Cloudflare KV (mapeo tickets) — migrar a D1 si se necesita consulta relacional más adelante
-- **IA**: Workers AI (`env.AI`), modelo `@cf/nvidia/nemotron-3-120b-a12b` (Nemotron 3 Super) — sin API key propia ni proveedor externo
+- **IA**: Workers AI (`env.AI`), modelo `@cf/mistralai/mistral-small-3.1-24b-instruct` (Mistral Small 3.1) — sin API key propia ni proveedor externo
 - **GitHub**: GitHub App (permisos `Issues: Read & Write` únicamente)
 - **Verificación de compra**: Google Play Developer API (Android) y Microsoft Store
   Collection API vía Entra ID (Windows)
