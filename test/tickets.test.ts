@@ -1153,6 +1153,82 @@ test('un webhook de etiqueta con una lectura anterior al análisis conserva la p
   assert.equal(ticket.respuestas?.length, 1);
 });
 
+test('el eco de las etiquetas del alta no devuelve a enviada una incidencia ya analizada', async (t) => {
+  const { crearBorrador, solicitar, detalle, enviarEventoGitHub, pendientes } = await escenario(t);
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  assert.equal((await detalle(id)).estado, 'analizada');
+  // GitHub notifica una entrega por cada etiqueta puesta al crear el issue.
+  const issue = { number: 123, state: 'open', labels: [{ name: 'estado:enviada' }, { name: 'severidad:baja' }] };
+  for (const [etiqueta, sender] of [['estado:enviada', 'Bot'], ['severidad:baja', 'Bot'], ['duplicada', 'User']]) {
+    const eco = await enviarEventoGitHub('issues', {
+      action: 'labeled', issue: { ...issue, updated_at: new Date(Date.now() + 5_000).toISOString() },
+      label: { name: etiqueta }, sender: { type: sender },
+    });
+    assert.equal(eco.status, 200);
+    assert.equal((await detalle(id)).estado, 'analizada', etiqueta);
+    assert.equal((await (await solicitar('/tickets')).json()).tickets[0].estado, 'analizada', etiqueta);
+  }
+});
+
+test('el detalle espera a la última ficha escrita y refleja la aceptación aunque KV vaya atrasado', async (t) => {
+  const { crearBorrador, solicitar, detalle, enviarEventoGitHub, kv, pendientes } = await escenario(t);
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  const atrasada = await kv.get(`ticket:${id}`, 'json');
+  assert.equal((await solicitar(`/tickets/${id}/responder`, { texto: 'Sigue fallando al exportar.' })).status, 200);
+  await Promise.all(pendientes);
+
+  const leer = kv.get;
+  let obsoletas = 2;
+  let confirmacionInvisible = false;
+  t.mock.method(kv, 'get', async (clave: string | string[], tipo?: string) => {
+    if (clave === `ticket:${id}` && obsoletas-- > 0) return structuredClone(atrasada);
+    if (confirmacionInvisible && Array.isArray(clave) && clave.some(k => k.startsWith('resolucion-confirmada:'))) {
+      return new Map(clave.map(k => [k, null]));
+    }
+    return leer(clave, tipo);
+  });
+  assert.ok((await detalle(id)).respuestas?.some(r => r.texto === 'Sigue fallando al exportar.'));
+
+  const cierre = new Date(Date.now() + 1_000).toISOString();
+  assert.equal((await enviarEventoGitHub('issues', {
+    action: 'closed', issue: { number: 123, state: 'closed', closed_at: cierre }, sender: { type: 'User' },
+  })).status, 200);
+  const aceptacion = await solicitar(`/tickets/${id}/confirmar`, {});
+  assert.equal(aceptacion.status, 200);
+  const { confirmada_at } = await aceptacion.json();
+  confirmacionInvisible = true;
+  assert.equal((await detalle(id)).confirmada_at, confirmada_at);
+});
+
+test('el detalle se sirve sin esperar a una operación en curso y sigue disponible sin coordinador', async (t) => {
+  const { crearBorrador, solicitar, detalle, env, pendientes } = await escenario(t);
+  const id = await crearBorrador();
+  assert.equal((await solicitar('/tickets/confirm', { ticket_id: id })).status, 200);
+  await Promise.all(pendientes);
+  const liberar = Promise.withResolvers<void>();
+  const fetchLocal = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (String(url).endsWith('/comments')) await liberar.promise;
+    return fetchLocal(url, init);
+  });
+  const respuesta = solicitar(`/tickets/${id}/responder`, { texto: 'Mensaje con GitHub lento.' });
+  assert.equal((await detalle(id)).ticket_id, id);
+  liberar.resolve();
+  assert.equal((await respuesta).status, 200);
+
+  const coordinador = env.COORDINACION_TICKET;
+  env.COORDINACION_TICKET = undefined;
+  assert.equal((await detalle(id)).ticket_id, id);
+  env.COORDINACION_TICKET = { idFromName: (x: string) => x, get: () => ({ fetch: async () => { throw new Error('sin objeto'); } }) } as unknown as DurableObjectNamespace;
+  assert.equal((await detalle(id)).ticket_id, id);
+  env.COORDINACION_TICKET = coordinador;
+  assert.equal((await solicitar('/tickets/no-existe')).status, 404);
+});
+
 test('el equipo puede devolver un ticket a enviada y a analizada con un análisis completado', async (t) => {
   const { crearBorrador, solicitar, detalle, enviarEventoGitHub, pendientes } = await escenario(t);
   const id = await crearBorrador();

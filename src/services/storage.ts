@@ -399,6 +399,11 @@ export class Almacen {
     return ticket?.user_id === userId ? this.agregarResultadoAnalisis(ticket) : null;
   }
 
+  /** Añade análisis, cambios de estado y confirmación a una ficha ya leída. */
+  completarTicket(ticket: TicketBase): Promise<Ticket> {
+    return this.agregarResultadoAnalisis(ticket);
+  }
+
   /** Cerrar o reabrir depende del estado, aunque no se pueda leer la IA. */
   async obtenerTicketConEstado(ticketId: string, userId: string): Promise<Ticket | null> {
     const ticket = await this.obtenerTicketBase(ticketId);

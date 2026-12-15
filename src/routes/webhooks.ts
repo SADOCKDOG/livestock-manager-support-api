@@ -200,7 +200,13 @@ rutas.post('/github', async (c) => {
   const etiqueta = payload.label?.name;
   const etiquetado = evento === 'issues' && payload.action === 'labeled' && payload.issue?.state === 'open';
   const estadoDeEtiqueta = etiquetado && etiqueta ? ETIQUETA_A_ESTADO[etiqueta] : undefined;
-  const estado = estadoDeEtiqueta ?? estadoDesdePayload(payload, evento);
+  const estadoDelEvento = estadoDeEtiqueta ?? estadoDesdePayload(payload, evento);
+  // Al crear el issue, GitHub notifica cada etiqueta inicial. Ese eco, igual que
+  // poner una etiqueta ajena al estado, no es una devolución a «enviada»: si se
+  // registrara, taparía el análisis que el agente acaba de guardar.
+  const ecoDelAlta = estadoDelEvento === 'enviada' && etiquetado &&
+    (estadoDeEtiqueta === undefined || payload.sender?.type === 'Bot');
+  const estado = ecoDelAlta ? null : estadoDelEvento;
   const respuesta = respuestaDesdePayload(payload, evento);
   const cambiaEstado = evento === 'issues' && ['labeled', 'unlabeled', 'closed', 'reopened'].includes(payload.action ?? '');
   if (!respuesta && (!estado || !cambiaEstado)) return c.json({ ok: true, ignorado: 'sin cambios' });

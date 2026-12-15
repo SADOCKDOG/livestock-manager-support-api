@@ -1,5 +1,5 @@
 import { Hono, type Context } from 'hono';
-import { aceptarResolucion, confirmarAlta, responderTicket } from '../routes/tickets';
+import { aceptarResolucion, confirmarAlta, leerDetalle, responderTicket } from '../routes/tickets';
 import { aplicarEventoCoordinado } from '../routes/webhooks';
 import { crearIssue, FalloAntesDeCrearIssue, reconciliarIssue, type DatosIssue } from './github';
 import type { Env, Plataforma, Ticket, Variables } from '../types';
@@ -7,7 +7,7 @@ import type { Env, Plataforma, Ticket, Variables } from '../types';
 export type ResultadoAlta = { tipo: 'creada' | 'existente'; numeroIssue: number } | { tipo: 'pendiente' };
 type ReciboAlta = { tipo: 'creando' | 'pendiente' | 'registrada'; edicion: string; fecha: string; numeroIssue?: number };
 type Aceptacion = { fecha: string; cierre: string | null };
-type Operacion = 'alta' | 'respuesta' | 'aceptacion' | 'evento';
+type Operacion = 'alta' | 'respuesta' | 'aceptacion' | 'evento' | 'detalle';
 type Origen = { user_id: string; plataforma: Plataforma };
 type DatosInternos = { id: string; usuario: Origen; cuerpo: Record<string, any> };
 type ContextoInterno = { Bindings: Env; Variables: Variables & { operacion: DatosInternos; coord: CoordinacionTicket } };
@@ -51,17 +51,21 @@ export class CoordinacionTicket {
     this.app.post('/respuesta', responderTicket);
     this.app.post('/aceptacion', aceptarResolucion);
     this.app.post('/evento', aplicarEventoCoordinado);
+    this.app.post('/detalle', leerDetalle);
     this.app.onError(() => noDisponible());
   }
 
   fetch(request: Request): Promise<Response> {
     // Serialización de las mutaciones de este objeto, no un bloqueo global de Cloudflare.
     // Los recibos sobreviven a una evicción; la cola solo ordena las peticiones vivas.
-    const resultado = this.cola.then(() => this.app.fetch(request, this.env, {
+    const atender = async () => this.app.fetch(request, this.env, {
       waitUntil: (tarea: Promise<unknown>) => this.estado.waitUntil(tarea),
       passThroughOnException() {},
       props: {},
-    }));
+    });
+    // Una lectura no muta nada: no espera a que termine una llamada a GitHub.
+    if (new URL(request.url).pathname === '/detalle') return atender();
+    const resultado = this.cola.then(atender);
     this.cola = resultado.then(() => undefined, () => undefined);
     return resultado;
   }

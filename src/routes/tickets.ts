@@ -639,19 +639,55 @@ export async function aceptarResolucion(c: ContextoCoordinado) {
   return c.json({ confirmada_at: fecha });
 }
 
+const ESPERAS_FICHA_MS = [150, 300, 600];
+
+/**
+ * KV puede tardar hasta un minuto en propagar una escritura. El detalle se lee
+ * desde el coordinador, que es quien escribió la ficha y sabe cuál es la última:
+ * así el usuario ve su propio mensaje o su confirmación nada más enviarlos.
+ * Si el coordinador no está disponible se lee KV directamente; es preferible un
+ * detalle atrasado a ninguno.
+ */
 rutas.get('/:id', requiereSesion, async (c) => {
   const usuario = c.get('usuario');
   const id = c.req.param('id');
   if (!id) return c.json({ error: 'Falta el identificador' }, 400);
 
-  const almacen = new Almacen(c.env.TICKETS_KV);
-  const ticket = await almacen.obtenerTicket(id, usuario.user_id).catch(() => undefined);
-  if (ticket === undefined) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
-
-  // Mismo 404 si no existe o si es de otro usuario: no se filtra que exista.
-  if (!ticket) {
-    return c.json({ error: 'Incidencia no encontrada' }, 404);
+  if (c.env.COORDINACION_TICKET) {
+    const respuesta = await coordinar(c.env, id, 'detalle', { usuario: origen(c) });
+    if (respuesta.status !== 503) return respuesta;
   }
+  const ticket = await new Almacen(c.env.TICKETS_KV).obtenerTicket(id, usuario.user_id).catch(() => undefined);
+  return responderDetalle(c, ticket);
+});
+
+export async function leerDetalle(c: ContextoCoordinado) {
+  const { id, usuario } = c.get('operacion');
+  const coord = c.get('coord');
+  const almacen = new Almacen(c.env.TICKETS_KV);
+  try {
+    let base = await almacen.obtenerTicketBase(id);
+    for (const espera of ESPERAS_FICHA_MS) {
+      if (!base || base.user_id !== usuario.user_id || await coord.fichaActual(base)) break;
+      await new Promise<void>(resolve => setTimeout(resolve, espera));
+      base = await almacen.obtenerTicketBase(id);
+    }
+    if (base?.user_id !== usuario.user_id) return responderDetalle(c, null);
+    const ticket = await almacen.completarTicket(base);
+    if (ticket.estado === 'resuelta' && !ticket.confirmada_at) {
+      const aceptacion = await coord.aceptacionVigente(ticket);
+      if (aceptacion) ticket.confirmada_at = aceptacion.fecha;
+    }
+    return responderDetalle(c, ticket);
+  } catch {
+    return responderDetalle(c, undefined);
+  }
+}
+
+function responderDetalle(c: Pick<Context, 'json'>, ticket: Ticket | null | undefined) {
+  if (ticket === undefined) return c.json(INCIDENCIAS_NO_DISPONIBLES, 503);
+  // Mismo 404 si no existe o si es de otro usuario: no se filtra que exista.
+  if (!ticket) return c.json({ error: 'Incidencia no encontrada' }, 404);
 
   return c.json({
     ticket_id: ticket.ticket_id,
@@ -671,6 +707,6 @@ rutas.get('/:id', requiereSesion, async (c) => {
     // le ha contestado el equipo.
     respuestas: (ticket.respuestas ?? []).map(({ github_comment_id: _interno, ...respuesta }) => respuesta),
   });
-});
+}
 
 export default rutas;

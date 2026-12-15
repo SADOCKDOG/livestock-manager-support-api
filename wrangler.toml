@@ -26,6 +26,19 @@ binding = "AI"
 binding = "TICKETS_KV"
 id = "4fd0fd1738244c4799628b32b9ce1487"
 
+# Coordinador de incidencias (Durable Object): serializa el alta, las respuestas
+# y los avisos de GitHub de cada ticket. Sin este binding, confirmar y responder
+# devuelven 503. La migracion se aplica una sola vez; no se edita ni se reutiliza
+# su etiqueta, y despues de aplicarla no se puede volver con `wrangler rollback`
+# a una version anterior a ella.
+[[durable_objects.bindings]]
+name = "COORDINACION_TICKET"
+class_name = "CoordinacionTicket"
+
+[[migrations]]
+tag = "coordinacion-ticket-v1"
+new_sqlite_classes = ["CoordinacionTicket"]
+
 # Produccion. Wrangler no hereda vars ni bindings por entorno: se repiten.
 [env.production.vars]
 GITHUB_REPO_OWNER = "SADOCKDOG"
@@ -40,6 +53,15 @@ binding = "AI"
 [[env.production.kv_namespaces]]
 binding = "TICKETS_KV"
 id = "4fd0fd1738244c4799628b32b9ce1487"
+
+# Los bindings no se heredan por entorno.
+[[env.production.durable_objects.bindings]]
+name = "COORDINACION_TICKET"
+class_name = "CoordinacionTicket"
+
+[[env.production.migrations]]
+tag = "coordinacion-ticket-v1"
+new_sqlite_classes = ["CoordinacionTicket"]
 
 # Observabilidad. Activada desde el panel el 2026-08-29 y reflejada aqui porque
 # un `wrangler deploy` sin este bloque la volveria a apagar, y sin logs los
