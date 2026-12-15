@@ -9,6 +9,7 @@
  */
 
 import type { ResultadoLicencia } from './playBilling';
+import { estadoLicencia } from '../utils/licencia.ts';
 
 /** InAppOfferToken del complemento en Partner Center. Debe coincidir. */
 export const PRODUCTO_SOPORTE_MS = 'support_unlock';
@@ -64,11 +65,12 @@ export function licenciaVivaSegunAlmacen(
   usuario: { licencia_soporte_activa?: boolean; licencia_expira?: string | null } | null,
   ahora: number = Date.now(),
 ): { activa: boolean } {
-  if (!usuario || !usuario.licencia_soporte_activa) return { activa: false };
-  if (!usuario.licencia_expira) return { activa: true };
-  const expira = Date.parse(usuario.licencia_expira);
-  if (Number.isNaN(expira)) return { activa: true };
-  return { activa: expira > ahora };
+  return {
+    activa: estadoLicencia({
+      licencia_soporte_activa: usuario?.licencia_soporte_activa === true,
+      licencia_expira: usuario?.licencia_expira ?? null,
+    }, ahora) === 'activa',
+  };
 }
 
 function acreditaCompra(status: string | undefined): boolean {

@@ -10,7 +10,7 @@ Repo independiente de `LIVESTOCK-MANAGER` y `livestock-desktop`: no comparte his
 
 - **Runtime**: Cloudflare Workers
 - **Almacenamiento**: Cloudflare KV (mapeo tickets) — migrar a D1 si se necesita consulta relacional más adelante
-- **IA**: Workers AI (`env.AI`), modelo `@cf/nvidia/nemotron-3-120b-a12b` (Nemotron 3 Super) — sin API key propia ni proveedor externo
+- **IA**: Workers AI (`env.AI`), modelo `@cf/mistralai/mistral-small-3.1-24b-instruct` (Mistral Small 3.1) — sin API key propia ni proveedor externo
 - **GitHub**: GitHub App (permisos `Issues: Read & Write` únicamente)
 - **Verificación de compra**: Google Play Developer API (Android) y Microsoft Store
   Collection API vía Entra ID (Windows)
@@ -128,8 +128,9 @@ npm run typecheck
 npm test
 ```
 
-Las pruebas usan `node --test` con el borrado de tipos nativo de Node (>= 22):
-no hacen falta dependencias ni compilación previa.
+Las pruebas usan `node --test` con Node 22.18 o posterior. Tras `npm ci`, se
+ejecutan sin compilar previamente el Worker. Las pruebas de contrato de
+tickets simulan KV, Workers AI y GitHub de forma local.
 
 ### 7. Despliegue
 
@@ -151,7 +152,7 @@ En el repo de soporte dedicado: `Settings → Webhooks → Add webhook`
 | `POST` | `/tickets` | JWT + licencia activa | Estructura el reporte con IA y devuelve un borrador |
 | `POST` | `/tickets/confirm` | JWT + licencia activa | Crea el issue en GitHub y lanza el agente |
 | `GET` | `/tickets` | JWT | Listado propio, con estado y número de respuestas |
-| `GET` | `/tickets/:id` | JWT | Detalle con el hilo completo |
+| `GET` | `/tickets/:id` | JWT | Reporte original, ficha confirmada y conversación de una incidencia propia |
 | `POST` | `/tickets/:id/responder` | JWT | Mensaje del usuario en una incidencia abierta |
 | `POST` | `/tickets/:id/confirmar` | JWT | El usuario acepta la resolución y se cierra el issue |
 | `POST` | `/auth/verify-purchase` | No | Verifica la compra y devuelve el JWT de sesión. El campo `plataforma` decide contra quién: `android` → Google Play, `windows` → Microsoft Store |
@@ -163,6 +164,35 @@ En el repo de soporte dedicado: `Settings → Webhooks → Add webhook`
 
 Las rutas de lectura y de mensaje **no exigen licencia activa**, a propósito: quien
 ya abrió una incidencia puede seguir hablando de ella aunque su licencia caduque.
+
+### Contenido de la incidencia
+
+`POST /tickets` acepta hasta 4.000 unidades UTF-16 en `descripcion`, medidas antes
+de limpiar el texto. Si se supera el límite, devuelve HTTP 400 con un mensaje de
+validación. El Worker guarda el texto recibido íntegro como `descripcion_original`
+en el borrador temporal. Para la IA normaliza los espacios, los saltos y los
+caracteres de control en una copia sujeta al mismo límite.
+
+`POST /tickets/confirm` copia `descripcion_original` del borrador asociado al
+usuario e ignora el campo homónimo del cliente. Guarda también el título, la
+descripción y los pasos confirmados, la posible causa sugerida por la IA y el
+estado de análisis inicial `pendiente`.
+
+El cuerpo de la confirmación admite `severidad` con `alta`, `media` o `baja`.
+El valor elegido se guarda en la ficha y determina la etiqueta del issue. Si
+se omite, el Worker usa la sugerencia del borrador. Cualquier otro valor
+devuelve HTTP 400 antes de registrar el ticket. Si el proveedor de IA no
+sugiere una severidad válida, el borrador propone `media`.
+
+El borrador y la ficha usan texto plano en los campos estructurados. El Worker
+escapa el texto al construir la publicación en GitHub. `GET /tickets/:id`
+devuelve `descripcion_original` íntegra y los campos
+`descripcion`, `pasos_reproduccion`, `severidad`, `posible_causa`, `analisis_estado`
+y `respuestas`. El cliente debe renderizar el texto como texto plano. Si el
+registro anterior carece de `descripcion_original`, el detalle devuelve `null`.
+`descripcion`, `posible_causa` y `analisis_estado` también devuelven `null` si faltan,
+y los pasos ausentes se devuelven como `[]`. `GET /tickets` mantiene el resumen
+con el número y la fecha de la última respuesta ajena.
 
 ## Identidad del usuario
 
@@ -375,40 +405,74 @@ real solo es posible en el MSIX firmado; para probar el resto en local,
 | `curso` | Un mantenedor | Confirmada como fallo, se trabaja en ella |
 | `resuelta` | Un mantenedor | El equipo la da por resuelta — **propuesta, no cierre** |
 
-Los estados tienen rango (`RANGO_ESTADO` en `src/types.ts`). Los eventos de
-GitHub no llegan ordenados, así que el estado automático `analizada` nunca
-puede hacer retroceder una incidencia que un mantenedor ya movió. Lo que decide
-una persona manda siempre, incluso hacia atrás.
+Los eventos de GitHub pueden llegar fuera de orden. El Worker guarda las
+etiquetas y los cambios de apertura o cierre en claves de entrega separadas de
+la conversación. Al leer el ticket, aplica sus cambios por fecha. Una etiqueta
+humana `enviada` puede volver desde `revision` o `curso` si es posterior. Tras
+esa vuelta, una etiqueta humana `analizada` recupera el análisis completado
+cuando está visible. Las etiquetas tempranas `enviada` y `analizada` preservan
+`resuelta`.
 
 ### El agente
 
-Se ejecuta una sola vez, en `POST /tickets/confirm`, y hace tres cosas: publica
-una hipótesis técnica para el equipo, publica una respuesta para el usuario y
-mueve la incidencia a `analizada`. Las incidencias creadas antes de existir el
-agente se quedan en `enviada` para siempre; es lo esperado.
+Al confirmar el borrador se registra el ticket como `enviada` y el análisis como
+`pendiente`. El Worker prepara la primera respuesta en segundo plano, con hasta
+dos intentos de inferencia de 10 segundos cada uno. Una respuesta útil recoge
+lo que el asistente ha entendido, propone al menos una comprobación concreta
+y pide los datos que falten cuando proceda. El Worker guarda la respuesta y
+marca el análisis como `completado`. El estado pasa de `enviada` a `analizada`
+si el equipo aún no lo ha avanzado.
+
+Si se agotan los intentos, `analisis_estado` pasa a `fallido` y el ticket sigue
+`enviada` si el equipo aún no lo ha avanzado. El historial muestra un acuse que
+confirma la recepción y explica que el asistente no pudo analizar la incidencia.
+Tanto la respuesta inicial como el acuse se guardan en KV antes de copiarse en
+GitHub. El Worker guarda ese resultado en una clave independiente de la ficha
+que actualizan los webhooks. Si KV rechaza las tres escrituras del resultado,
+el Worker intenta guardar un acuse con estado `fallido` en una clave de
+reserva. Si al cabo de dos minutos ambas claves siguen ausentes, el historial
+intenta registrar ese acuse antes de mostrarlo. Devuelve HTTP 503 si falla la
+lectura del resultado o la escritura de la reserva. Los registros de diagnóstico
+incluyen el identificador del ticket, la fase, el resultado y la categoría de
+error cuando procede.
+
+La confirmación solo devuelve HTTP 200 si la ficha está guardada y el Worker ha
+asegurado los índices de historial y webhook. Si falla el indexado, devuelve
+HTTP 503 con `CONFIRMACION_PENDIENTE` y conserva el borrador. Repetir la
+confirmación con el mismo identificador y usuario repara los índices de la
+ficha ya visible en KV sin crear otro issue. El análisis se inicia al persistir
+la ficha. Si GitHub confirma la creación del issue y se agotan las escrituras
+de la ficha, el Worker intenta dejar un comprobante durante 24 horas. Un
+reintento con ese comprobante recupera el mismo issue y la edición ya enviada.
+
+Cada ticket tiene su propia clave de índice de historial. El listado combina
+esas claves con el índice heredado por usuario, ordena por fecha y presenta
+una sola entrada por ticket.
 
 ### Marcadores
 
-La GitHub App publica con una sola identidad, así que los tres tipos de
-comentario se distinguen por un marcador HTML en la primera línea
+La GitHub App publica con una sola identidad, así que el Worker distingue los
+comentarios con un marcador HTML en la primera línea
 (`src/utils/agente.ts`):
 
 | Marcador | Qué es | Llega a la app |
 |---|---|---|
 | *(ninguno)* | Hipótesis técnica de la IA | No |
-| `<!-- livestock:respuesta-agente -->` | Respuesta del agente al usuario | Sí, como «Asistente automático» |
+| `<!-- livestock:primera-respuesta -->` | Copia de la primera respuesta o del acuse | Sí, desde KV |
+| `<!-- livestock:respuesta-agente -->` | Respuesta de seguimiento o primera respuesta antigua | Sí, por webhook |
 | `<!-- livestock:mensaje-usuario -->` | Mensaje escrito desde la app | No — ya está en KV |
 
-Son infalsificables porque `limpiarTexto()` borra los comentarios HTML de todo
-lo que escriben el usuario y la IA.
+El Worker escapa el HTML que escriben el usuario y la IA antes de anteponer un
+marcador al comentario de GitHub.
 
 ### Confirmación de la resolución
 
 `resuelta` la marca el equipo, que no puede saber si al usuario le ha servido.
 Hasta que llega su confirmación es una propuesta, y la app se lo pregunta:
 
-- **Sí** → `POST /tickets/:id/confirmar`: fija `confirmada_at`, comenta y cierra
-  el issue. Es el cierre real.
+- **Sí** → `POST /tickets/:id/confirmar` registra `confirmada_at` para el cierre
+  vigente, comenta y cierra el issue. La fecha del cierre original y el hilo
+  se conservan.
 - **No** → un mensaje normal por `/responder`: reabre el issue y devuelve la
   incidencia a `revision` (no a `curso`: vuelve a la cola, nadie está con ella).
 

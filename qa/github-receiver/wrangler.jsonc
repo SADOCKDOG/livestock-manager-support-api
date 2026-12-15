@@ -1,0 +1,35 @@
+{
+  "name": "livestock-support-qa-github-receiver",
+  "main": "src/index.ts",
+  // Coincide con el runtime de Miniflare ya instalado en el Worker padre.
+  "compatibility_date": "2026-09-30",
+  "workers_dev": false,
+  "preview_urls": false,
+  "services": [
+    {
+      "binding": "SOPORTE_QA",
+      "service": "livestock-manager-support-api-qa"
+    }
+  ],
+  "vars": {
+    "GITHUB_REPO_ID": "1471785510",
+    "GITHUB_REPO_FULL_NAME": "SADOCKDOG/livestock-support-qa"
+  },
+  // GITHUB_WEBHOOK_SECRET se instala aparte como secreto; nunca en vars.
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      // Solo se persisten los console.* estructurados y saneados del receptor.
+      "invocation_logs": false,
+      "persist": true
+    },
+    // Evita capturas automáticas de solicitudes en este perímetro sensible.
+    "traces": {
+      "enabled": false,
+      "persist": false
+    }
+  }
+}

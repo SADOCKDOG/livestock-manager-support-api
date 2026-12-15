@@ -22,9 +22,15 @@ export async function limitarTickets(c: Ctx, next: Next) {
   const usuario = c.get('usuario');
   if (!usuario) return c.json({ error: 'Falta la sesion' }, 401);
 
+  const respuesta = await respuestaLimiteTickets(c, usuario.user_id);
+  if (respuesta) return respuesta;
+  await next();
+}
+
+export async function respuestaLimiteTickets(c: Pick<Ctx, 'env' | 'json'>, userId: string) {
   const maximo = parseInt(c.env.MAX_TICKETS_PER_DAY ?? '5', 10) || 5;
   const almacen = new Almacen(c.env.TICKETS_KV);
-  const usados = await almacen.contarTicketsDelDia(usuario.user_id);
+  const usados = await almacen.contarTicketsDelDia(userId);
 
   if (usados >= maximo) {
     return c.json(
@@ -36,6 +42,4 @@ export async function limitarTickets(c: Ctx, next: Next) {
       429,
     );
   }
-
-  await next();
 }

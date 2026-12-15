@@ -199,7 +199,7 @@ test('caducada: se puede adoptar la identidad, que es la reinstalacion legitima'
   assert.equal(r.activa, false);
 });
 
-test('sin fecha de caducidad se frena: ante la duda, no se adopta', () => {
+test('null conserva el derecho perpetuo pero una fecha inválida no se considera viva', () => {
   assert.equal(
     licenciaVivaSegunAlmacen({ licencia_soporte_activa: true, licencia_expira: null }, AHORA).activa,
     true,
@@ -207,7 +207,7 @@ test('sin fecha de caducidad se frena: ante la duda, no se adopta', () => {
   assert.equal(
     licenciaVivaSegunAlmacen({ licencia_soporte_activa: true, licencia_expira: 'vaya' }, AHORA)
       .activa,
-    true,
+    false,
   );
 });
 

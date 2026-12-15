@@ -13,6 +13,8 @@
 import type { Context, Next } from 'hono';
 import { jwtVerify } from 'jose';
 import { Almacen } from '../services/storage';
+import { estadoLicencia } from '../utils/licencia';
+import { esOAuthQa } from './access-qa';
 import type { Env, SesionJWT, Variables } from '../types';
 
 type Ctx = Context<{ Bindings: Env; Variables: Variables }>;
@@ -45,7 +47,8 @@ export async function verificarSesion(
 
 /** Exige un JWT de sesion valido y deja el usuario en el contexto. */
 export async function requiereSesion(c: Ctx, next: Next) {
-  const cabecera = c.req.header('Authorization') ?? '';
+  const nombreCabecera = esOAuthQa(c.env) ? 'X-Support-Authorization' : 'Authorization';
+  const cabecera = c.req.header(nombreCabecera) ?? '';
   const token = cabecera.startsWith('Bearer ') ? cabecera.slice(7) : '';
   if (!token) return c.json({ error: 'Falta el token de sesion' }, 401);
 
@@ -76,7 +79,10 @@ export async function requiereLicencia(c: Ctx, next: Next) {
   }
 
   const usuario = c.get('usuario');
-  if (!usuario?.licencia_soporte_activa) {
+  const estado = usuario
+    ? estadoLicencia(usuario)
+    : 'inactiva';
+  if (estado === 'inactiva') {
     return c.json(
       {
         error: 'Necesitas una licencia de soporte activa',
@@ -86,7 +92,7 @@ export async function requiereLicencia(c: Ctx, next: Next) {
     );
   }
 
-  if (usuario.licencia_expira && Date.parse(usuario.licencia_expira) < Date.now()) {
+  if (estado === 'caducada') {
     return c.json(
       { error: 'Tu licencia de soporte ha caducado', codigo: 'LICENCIA_CADUCADA' },
       403,

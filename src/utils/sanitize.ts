@@ -26,39 +26,53 @@ function escaparHtml(entrada: string): string {
     .replace(/'/g, '&#39;');
 }
 
-/**
- * Escapa HTML y neutraliza patrones de mención / referencia.
- *
- * La sanitizacion basada en regex para borrar etiquetas es frágil y CodeQL la
- * marca como peligrosa. Para este caso lo correcto es escapar HTML y tratar el
- * contenido como texto plano antes de publicarlo en GitHub.
- */
-export function limpiarTexto(entrada: unknown, maximo: number): string {
+/** Recupera el texto de un borrador que se guardó con el escape antiguo. */
+export function desescaparHtml(texto: string): string {
+  return texto
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+/** Limpia controles y normaliza espacios y saltos de línea. */
+function sanearTexto(entrada: unknown): string {
   if (typeof entrada !== 'string') return '';
 
-  let s = escaparHtml(entrada)
+  return entrada
     .replace(/(^|\s)@([a-zA-Z0-9-]+)/g, '$1@$2')
     .replace(/(^|\s)#(\d+)/g, '$1#$2')
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
     .replace(/\r\n/g, '\n')
     .replace(/\n{4,}/g, '\n\n\n')
     .trim();
+}
 
-  if (s.length > maximo) s = s.slice(0, maximo) + '…';
-  return s;
+function acotarTexto(texto: string, maximo: number): string {
+  return texto.length > maximo ? texto.slice(0, maximo) + '…' : texto;
+}
+
+export function normalizarTexto(entrada: unknown, maximo: number): string {
+  return acotarTexto(sanearTexto(entrada), maximo);
+}
+
+/** Escapa el HTML antes de publicar el contenido en GitHub. */
+export function limpiarTexto(entrada: unknown, maximo: number): string {
+  return acotarTexto(escaparHtml(sanearTexto(entrada)), maximo);
 }
 
 /** El titulo va en una sola linea. */
-export function limpiarTitulo(entrada: unknown): string {
-  return limpiarTexto(entrada, LIMITES.titulo).replace(/\n+/g, ' ');
+export function normalizarTitulo(entrada: unknown): string {
+  return normalizarTexto(entrada, LIMITES.titulo).replace(/\n+/g, ' ');
 }
 
 /** Los pasos se acotan en numero y longitud. */
-export function limpiarPasos(entrada: unknown): string[] {
+export function normalizarPasos(entrada: unknown): string[] {
   if (!Array.isArray(entrada)) return [];
   return entrada
     .slice(0, LIMITES.pasos)
-    .map((p) => limpiarTexto(p, LIMITES.paso).replace(/\n+/g, ' '))
+    .map((p) => normalizarTexto(p, LIMITES.paso).replace(/\n+/g, ' '))
     .filter((p) => p.length > 0);
 }
 

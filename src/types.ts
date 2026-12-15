@@ -8,6 +8,7 @@
 export interface Env {
   // --- Bindings ---
   TICKETS_KV: KVNamespace;
+  COORDINACION_TICKET?: DurableObjectNamespace;
   /** Workers AI. Sustituye a la API de Anthropic: no lleva clave ni saldo. */
   AI: Ai;
 
@@ -20,6 +21,11 @@ export interface Env {
   MAX_TICKETS_MS_POR_HORA?: string;
   /** Solo 'development' salta la verificacion de licencia. Nunca en produccion. */
   ENTORNO?: string;
+  /** Solo QA: activar separación de credenciales mediante Cloudflare Access. */
+  QA_ACCESS_OAUTH?: string;
+  /** Solo QA: emisor y audiencia exactos de la aserción Cloudflare Access. */
+  QA_ACCESS_ISSUER?: string;
+  QA_ACCESS_AUDIENCE?: string;
 
   // --- Secretos (wrangler secret put) ---
   GITHUB_APP_ID: string;
@@ -60,7 +66,15 @@ export const RANGO_ESTADO: Record<EstadoTicket, number> = {
   resuelta: 4,
 };
 
-export type Severidad = 'alta' | 'media' | 'baja';
+const SEVERIDADES = ['alta', 'media', 'baja'] as const;
+
+export type Severidad = typeof SEVERIDADES[number];
+
+export function esSeveridad(valor: unknown): valor is Severidad {
+  return SEVERIDADES.some(severidad => severidad === valor);
+}
+
+export type EstadoAnalisis = 'pendiente' | 'completado' | 'fallido';
 
 /** Plataforma de origen: determina como se verifica la licencia. */
 export type Plataforma = 'android' | 'web' | 'windows';
@@ -69,11 +83,12 @@ export type Plataforma = 'android' | 'web' | 'windows';
  * Respuesta a una incidencia.
  *
  * Nace de un comentario en el issue, pero el usuario nunca ve GitHub: no se
- * guarda ni el login del autor ni el numero del comentario, solo lo que hay
- * que ensenar. La hipotesis tecnica de la IA no llega hasta aqui: se filtra en
+ * expone ni el login del autor ni el número del comentario. La hipotesis tecnica de la IA no llega hasta aqui: se filtra en
  * el webhook por no llevar el marcador del agente.
  */
 export interface RespuestaTicket {
+  /** Metadato interno de KV; se elimina de las respuestas HTTP públicas. */
+  github_comment_id?: number;
   /** ISO 8601. */
   fecha: string;
   texto: string;
@@ -96,6 +111,13 @@ export interface Ticket {
   estado: EstadoTicket;
   titulo: string;
   severidad: Severidad;
+  // La ficha ampliada puede faltar en los registros antiguos.
+  /** Texto original sin transformar. El cliente debe renderizarlo como texto plano. */
+  descripcion_original?: string;
+  descripcion?: string;
+  pasos_reproduccion?: string[];
+  posible_causa?: string;
+  analisis_estado?: EstadoAnalisis;
   created_at: string;
   updated_at: string;
   /**
@@ -148,6 +170,10 @@ export interface BorradorTicket {
   severidad: Severidad;
   /** Hipotesis tecnica de la IA. Va como comentario, nunca como codigo. */
   posible_causa?: string;
+  /** Texto del POST original, añadido por el servidor solo al guardar en KV. */
+  descripcion_original?: string;
+  /** Distingue en KV el borrador en texto plano del formato escapado anterior. */
+  formato_texto?: 'plano';
 }
 
 /** Contexto del dispositivo que acompana al reporte. */
