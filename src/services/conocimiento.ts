@@ -113,7 +113,7 @@ export const FICHAS: Ficha[] = [
     clave: 'leche',
     titulo: 'Ordeños, tanques y albaranes de leche',
     temas: ['leche', 'ordeno', 'ordene', 'tanque', 'albaran', 'letra q', 'infolac', 'litros', 'cisterna', 'analitica'],
-    texto: 'Están en ExPro, Láctea, y solo aparecen si la finca tiene activado Leche. Primero se crea el tanque, después se registran los ordeños contra ese tanque y por último la entrega con Albarán leche. Si no deja hacer un albarán, conviene revisar que el tanque tenga litros, la temperatura anotada y que no haya animales en supresión de leche.',
+    texto: 'Están en ExPro, Láctea. Si no aparecen, la finca no tiene activado Leche: se activa en Ajustes, editando la finca, con el interruptor Leche (no se activa desde ExPro). Primero se crea el tanque, después se registran los ordeños contra ese tanque y por último la entrega con Albarán leche. Si no deja hacer un albarán, conviene revisar que el tanque tenga litros, la temperatura anotada y que no haya animales en supresión de leche.',
   },
   {
     clave: 'pesajes',
