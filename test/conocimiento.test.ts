@@ -1,33 +1,67 @@
 /**
- * Pruebas de `recuperarConocimiento`. Sin red.
+ * Pruebas de la base de conocimiento. Sin red.
  *
  *   node --test test/
  */
 
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { recuperarConocimiento } from '../src/services/conocimiento.ts';
+import { FICHAS, recuperarConocimiento } from '../src/services/conocimiento.ts';
 
-test('un texto sobre historiales por plataforma devuelve ese fragmento', () => {
-  const resultado = recuperarConocimiento(
-    'en el movil no veo los animales que guarde en el ordenador, son historiales distintos',
-  );
-  assert.ok(resultado.toLowerCase().includes('plataforma'), 'deberia traer el fragmento de plataformas');
-  assert.ok(resultado.toLowerCase().includes('no unifica'), 'deberia citar que no unifica historiales');
-});
+const titulo = (clave: string) => FICHAS.find((f) => f.clave === clave)!.titulo;
 
-test('un texto sobre estados de la incidencia conecta con como se lleva una', () => {
-  const resultado = recuperarConocimiento('ya me funciona el fallo, la incidencia esta resuelta');
-  assert.ok(resultado.includes('Como se lleva una incidencia'), 'deberia traer ese fragmento');
-});
+// Como escribe la gente: sin acentos, sin nombres de menú y sin tecnicismos.
+const CASOS: Array<[string, string]> = [
+  ['como hago una copia de seguridad de mis animales', 'copia_guardar'],
+  ['he perdido todo, como recupero la copia', 'copia_restaurar'],
+  ['me he comprado un movil nuevo y quiero pasar las vacas', 'cambiar_de_dispositivo'],
+  ['he actualizado en windows y la app esta vacia', 'traslado_windows'],
+  ['no me deja dar de alta una oveja', 'alta_animal'],
+  ['me dice que el crotal no es valido', 'crotal'],
+  ['acerco el movil al crotal y el nfc no lee nada', 'chip'],
+  ['se me ha muerto un ternero como lo quito', 'baja_animal'],
+  ['no me deja meter mas animales, hay un maximo?', 'limites'],
+  ['no me sale lo de los ordeños', 'leche'],
+  ['le puse antibiotico a una vaca y no me deja venderla', 'tratamientos'],
+  ['donde apunto un parto', 'reproduccion'],
+  ['como peso los terneros', 'pesajes'],
+  ['el silo no me dice los dias de autonomia', 'silos'],
+  ['necesito la guia de movimiento', 'tramites'],
+  ['quiero meter mis parcelas del sigpac', 'zonas'],
+  ['como saco un informe en pdf', 'informes'],
+  ['se me ha caducado la suscripcion y no puedo renovar', 'licencia_soporte'],
+  ['me contestara una persona a la incidencia?', 'incidencias'],
+  ['la app se queda cargando', 'arranque'],
+];
+
+for (const [pregunta, clave] of CASOS) {
+  test(`«${pregunta}» recibe la ficha ${clave}`, () => {
+    assert.ok(recuperarConocimiento(pregunta).includes(`(${titulo(clave)})`));
+  });
+}
 
 test('un texto sin relacion no aporta conocimiento', () => {
-  const resultado = recuperarConocimiento('xyz abc 123');
-  assert.equal(resultado, '');
+  assert.equal(recuperarConocimiento('xyz abc 123'), '');
 });
 
-test('ninguna consulta devuelve documentacion interna de desarrollo', () => {
-  for (const texto of ['version del paquete MSIX en Partner Center', 'npm run sync maestro desktop', 'tests Playwright y axe-core en Android']) {
-    assert.doesNotMatch(recuperarConocimiento(texto), /MSIX|Partner Center|npm run|Playwright|adb |GitHub|repositorio/i, texto);
+test('«ordenador» no se confunde con ordeño', () => {
+  assert.ok(!recuperarConocimiento('mi ordenador').includes(titulo('leche')));
+});
+
+test('nunca se inyectan mas de cuatro fichas', () => {
+  const todo = FICHAS.flatMap((f) => f.temas).join(' ');
+  assert.equal(recuperarConocimiento(todo).match(/^\(/gm)?.length, 4);
+});
+
+test('ninguna ficha contiene documentacion interna de desarrollo', () => {
+  for (const f of FICHAS) {
+    assert.doesNotMatch(f.texto, /MSIX|Partner Center|npm|Playwright|adb |GitHub|repositorio|IndexedDB|localStorage|\.js\b|Worker|Capacitor|Tauri/i, f.clave);
+  }
+});
+
+test('ninguna ficha aconseja desinstalar ni borrar datos', () => {
+  for (const f of FICHAS) {
+    const sinAdvertencias = f.texto.replace(/(No hay que (desinstalar|borrar)|Actualizar no borra)[^.]*\./gi, '');
+    assert.doesNotMatch(sinAdvertencias, /desinstala|borra los datos|borra la app/i, f.clave);
   }
 });

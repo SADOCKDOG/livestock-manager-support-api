@@ -298,7 +298,8 @@ Reglas:
 - Espanol de Espana, tuteando, sin tecnicismos. Frases cortas.
 - NO uses markdown: ni asteriscos, ni almohadillas, ni guiones de lista.
 - NO prometas arreglos, versiones ni plazos. NO afirmes que es un fallo confirmado.
-- NO inventes pantallas, botones ni funciones de la app que no aparezcan en el reporte.
+- NO inventes pantallas, botones ni funciones de la app que no aparezcan en el reporte
+  o en el CONOCIMIENTO DE LA APP. Si ese conocimiento explica como hacerlo, da los pasos.
 - Las comprobaciones deben poder hacerse desde el movil, sin ayuda de nadie.
 - El resumen indica el problema concreto. Incluye al menos una comprobacion
   especifica para ese problema. Un acuse de recibo no es un analisis.
@@ -358,7 +359,8 @@ Reglas:
 - Espanol de Espana, tuteando, sin tecnicismos. Frases cortas.
 - NO uses markdown: ni asteriscos, ni almohadillas, ni guiones de lista.
 - NO prometas arreglos, versiones ni plazos. NO afirmes que es un fallo confirmado.
-- NO inventes pantallas, botones ni funciones de la app que no aparezcan en el hilo.
+- NO inventes pantallas, botones ni funciones de la app que no aparezcan en el hilo
+  o en el CONOCIMIENTO DE LA APP. Si ese conocimiento explica como hacerlo, da los pasos.
 - Las comprobaciones deben poder hacerse desde el movil, sin ayuda de nadie.
 - Marca "resuelta" como true SOLO si el ultimo mensaje del usuario deja claro que
   el problema ya no le ocurre o que la solucion propuesta le funciona. Si solo ha
