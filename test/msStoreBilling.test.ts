@@ -269,7 +269,7 @@ test('sin suscripciones: deniega', () => {
 });
 
 test('estados que no acreditan: deniega', () => {
-  for (const estado of ['Inactive', 'Canceled', 'Failed', 'InDunning', 'None']) {
+  for (const estado of ['Inactive', 'Canceled', 'Failed', 'None']) {
     const r = interpretarSuscripcion([suscripcion({ recurrenceState: estado })], INSTALACION, AHORA);
     assert.equal(r.activa, false, `estado ${estado}`);
   }
@@ -320,4 +320,49 @@ test('una cancelada que caduca mas tarde no tapa a la activa', () => {
   );
   assert.equal(r.activa, true);
   assert.equal(r.order_id, 'activa');
+});
+
+// --- Cobro fallido y periodo de gracia -------------------------------------
+// Microsoft pasa la suscripcion a InDunning mientras reintenta el cobro. Sigue
+// siendo del cliente (no le deja volver a comprarla), asi que cortarle antes
+// del final de la gracia lo deja sin servicio y sin forma de renovar.
+
+const AYER = new Date(AHORA - 86_400_000).toISOString();
+const EN_TRES_DIAS = new Date(AHORA + 3 * 86_400_000).toISOString();
+
+test('en cobro pendiente y dentro de la gracia: concede hasta el final de la gracia', () => {
+  const r = interpretarSuscripcion(
+    [suscripcion({ recurrenceState: 'InDunning', expirationTime: AYER, expirationTimeWithGrace: EN_TRES_DIAS })],
+    INSTALACION, AHORA);
+  assert.equal(r.activa, true);
+  assert.equal(r.expira, EN_TRES_DIAS);
+});
+
+test('en cobro pendiente antes de caducar, sin campo de gracia: concede hasta la caducidad', () => {
+  const r = interpretarSuscripcion(
+    [suscripcion({ recurrenceState: 'InDunning', expirationTime: EN_TRES_DIAS })], INSTALACION, AHORA);
+  assert.equal(r.activa, true);
+});
+
+test('en cobro pendiente y con la gracia agotada: deniega y explica que hay que revisar el pago', () => {
+  const r = interpretarSuscripcion(
+    [suscripcion({ recurrenceState: 'InDunning', expirationTime: AYER, expirationTimeWithGrace: AYER })],
+    INSTALACION, AHORA);
+  assert.equal(r.activa, false);
+  assert.match(r.motivo ?? '', /cobrar/);
+  assert.match(r.motivo ?? '', /account\.microsoft\.com\/services/);
+});
+
+test('activa pasada la fecha pero dentro de la gracia: concede', () => {
+  const r = interpretarSuscripcion(
+    [suscripcion({ expirationTime: AYER, expirationTimeWithGrace: EN_TRES_DIAS })], INSTALACION, AHORA);
+  assert.equal(r.activa, true);
+});
+
+test('una suscripcion terminal no se reactiva por tener gracia futura', () => {
+  for (const estado of ['Inactive', 'Canceled', 'Failed']) {
+    const r = interpretarSuscripcion(
+      [suscripcion({ recurrenceState: estado, expirationTimeWithGrace: EN_TRES_DIAS })], INSTALACION, AHORA);
+    assert.equal(r.activa, false, estado);
+  }
 });
