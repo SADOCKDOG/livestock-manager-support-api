@@ -1,0 +1,133 @@
+#!/usr/bin/env node
+/**
+ * Genera el índice de conocimiento del agente de soporte.
+ *
+ *   node scripts/indexar-conocimiento.mjs              genera .conocimiento/indice.json
+ *   node scripts/indexar-conocimiento.mjs --publicar   y lo sube a KV de producción
+ *
+ * Fuentes: los manuales de la app (origin/master del maestro) para contestar al
+ * usuario, y docs/dev para la nota interna al equipo. Rutas por defecto dentro de
+ * ~/repo; se cambian con LIVESTOCK_MAESTRO y LIVESTOCK_DOCS_DEV.
+ *
+ * Los vectores se calculan con Workers AI a través de un `wrangler dev` temporal,
+ * así que solo hace falta tener sesión en wrangler. El índice no se versiona.
+ */
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const RAIZ = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const MAESTRO = process.env.LIVESTOCK_MAESTRO ?? join(homedir(), 'repo', 'LIVESTOCK-MANAGER');
+const DOCS = process.env.LIVESTOCK_DOCS_DEV ?? join(homedir(), 'repo', 'docs', 'dev');
+const MODELO = '@cf/baai/bge-m3';
+const CLAVE = 'conocimiento:indice';
+const NAMESPACE = readFileSync(join(RAIZ, 'wrangler.toml'), 'utf8')
+  .match(/\[\[env\.production\.kv_namespaces\]\][\s\S]*?id = "([0-9a-f]+)"/)?.[1];
+
+const SIN_MANUAL = new Set(['manual/changelog.html', 'manual/manual_testers.html', 'manual/index.html']);
+const SIN_DOC = new Set(['validar-en-local-con-sesion.md']);
+const MAX = 1100;
+const MIN = 120;
+
+const ENTIDADES = { amp: '&', lt: '<', gt: '>', quot: '"', nbsp: ' ', aacute: 'á', eacute: 'é', iacute: 'í', oacute: 'ó', uacute: 'ú', ntilde: 'ñ', uuml: 'ü', Aacute: 'Á', Eacute: 'É', Iacute: 'Í', Oacute: 'Ó', Uacute: 'Ú', Ntilde: 'Ñ', laquo: '«', raquo: '»', mdash: '—', iquest: '¿', ordm: 'º', ordf: 'ª' };
+const plano = (html) => html
+  .replace(/<(style|script|svg|nav)\b[\s\S]*?<\/\1>/gi, ' ')
+  .replace(/<[^>]+>/g, ' ')
+  .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+  .replace(/&([a-zA-Z]+);/g, (m, n) => ENTIDADES[n] ?? m)
+  // Los manuales llevan nombres de fichero y de funciones que a un ganadero no le dicen nada.
+  .replace(/\[CAPTURA\]\s+\S+/g, ' ')
+  .replace(/\b(js|css)\/[\w./-]+/g, ' ')
+  .replace(/\b(window|App)\.[\w.]+(\([^)]*\))?/g, ' ')
+  .replace(/#\/[\w?=&/-]+/g, ' ')
+  .replace(/var\(--[\w-]+\)/g, ' ')
+  .replace(/\s+/g, ' ')
+  .trim();
+
+function partir(texto) {
+  const salida = [];
+  let resto = texto;
+  while (resto.length > MAX) {
+    let corte = resto.lastIndexOf('. ', MAX);
+    if (corte < MAX / 2) corte = resto.lastIndexOf(' ', MAX);
+    salida.push(resto.slice(0, corte + 1).trim());
+    resto = resto.slice(corte + 1);
+  }
+  if (resto.trim().length >= MIN || !salida.length) salida.push(resto.trim());
+  return salida.filter((t) => t.length >= MIN);
+}
+
+const trozos = [];
+const git = (...a) => execFileSync('git', ['-C', MAESTRO, '-c', 'core.quotepath=false', ...a], { encoding: 'utf8', maxBuffer: 64e6 });
+for (const ruta of git('ls-tree', '-r', '--name-only', 'origin/master', 'manual/').split('\n')) {
+  if (!/^manual\/[^/]+\.html$/.test(ruta) || SIN_MANUAL.has(ruta)) continue;
+  const html = git('show', `origin/master:${ruta}`);
+  const titulo = plano(html.match(/<title>([\s\S]*?)<\/title>/i)?.[1] ?? ruta).split(/ [—·] /)[0];
+  const cuerpo = html.match(/<body[^>]*>([\s\S]*)<\/body>/i)?.[1] ?? html;
+  for (const seccion of cuerpo.split(/(?=<h[23]\b)/i)) {
+    const apartado = plano(seccion.match(/^<h[23][^>]*>([\s\S]*?)<\/h[23]>/i)?.[1] ?? '');
+    for (const x of partir(plano(seccion))) {
+      trozos.push({ a: 'usuario', t: apartado ? `${titulo} · ${apartado}` : titulo, x });
+    }
+  }
+}
+for (const nombre of readdirSync(DOCS).sort()) {
+  if (!nombre.endsWith('.md') || SIN_DOC.has(nombre)) continue;
+  const md = readFileSync(join(DOCS, nombre), 'utf8').replace(/\r\n/g, '\n');
+  const titulo = md.match(/^# (.+)$/m)?.[1] ?? nombre;
+  for (const seccion of md.split(/(?=^#{2,3} )/m)) {
+    const apartado = seccion.match(/^#{2,3} (.+)$/m)?.[1];
+    for (const x of partir(seccion.replace(/\s+/g, ' ').trim())) {
+      trozos.push({ a: 'equipo', t: apartado ? `${titulo} · ${apartado}` : titulo, x });
+    }
+  }
+}
+const cuenta = (a) => trozos.filter((t) => t.a === a).length;
+console.log(`${trozos.length} fragmentos: ${cuenta('usuario')} de manuales, ${cuenta('equipo')} de documentación técnica`);
+if (!cuenta('usuario') || !cuenta('equipo')) throw new Error('Falta una de las dos fuentes; no se genera un índice a medias.');
+
+const tmp = mkdtempSync(join(tmpdir(), 'indice-soporte-'));
+writeFileSync(join(tmp, 'worker.js'), `export default { async fetch(req, env) {
+  if (req.method !== 'POST') return new Response('ok');
+  return Response.json(await env.AI.run('${MODELO}', { text: await req.json() }));
+} };`);
+writeFileSync(join(tmp, 'wrangler.toml'), 'name = "indexador-local"\nmain = "worker.js"\ncompatibility_date = "2026-09-01"\n[ai]\nbinding = "AI"\n');
+const wrangler = join(RAIZ, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
+const puerto = 8791;
+const dev = spawn(process.execPath, [wrangler, 'dev', '--config', join(tmp, 'wrangler.toml'), '--port', String(puerto), '--ip', '127.0.0.1', '--show-interactive-dev-session=false'], { stdio: 'ignore' });
+const url = `http://127.0.0.1:${puerto}/`;
+try {
+  for (let i = 0; ; i++) {
+    if (await fetch(url).then((r) => r.ok, () => false)) break;
+    if (i > 60) throw new Error('wrangler dev no arranca. ¿Tienes sesión? (npx wrangler login)');
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  for (let i = 0; i < trozos.length; i += 24) {
+    const lote = trozos.slice(i, i + 24);
+    const r = await fetch(url, { method: 'POST', body: JSON.stringify(lote.map((t) => `${t.t}\n${t.x}`)) });
+    const { data } = await r.json();
+    if (!r.ok || data?.length !== lote.length) throw new Error(`Workers AI no devolvió los vectores (${r.status})`);
+    lote.forEach((t, k) => {
+      const n = Math.hypot(...data[k]);
+      t.v = Buffer.from(Int8Array.from(data[k], (c) => Math.round((c / n) * 127)).buffer).toString('base64');
+    });
+  }
+} finally {
+  if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(dev.pid), '/T', '/F'], { stdio: 'ignore' });
+  else dev.kill();
+  try { rmSync(tmp, { recursive: true, force: true }); } catch { /* wrangler puede tardar en soltar la carpeta */ }
+}
+
+mkdirSync(join(RAIZ, '.conocimiento'), { recursive: true });
+const salida = join(RAIZ, '.conocimiento', 'indice.json');
+const json = JSON.stringify({ modelo: MODELO, trozos });
+writeFileSync(salida, json);
+console.log(`Índice generado: ${salida} (${Math.round(json.length / 1024)} KB)`);
+
+if (process.argv.includes('--publicar')) {
+  if (!NAMESPACE) throw new Error('No encuentro el namespace de producción en wrangler.toml');
+  const p = spawnSync(process.execPath, [wrangler, 'kv', 'key', 'put', CLAVE, '--path', salida, '--namespace-id', NAMESPACE, '--remote'], { cwd: RAIZ, stdio: 'inherit' });
+  process.exit(p.status ?? 1);
+}

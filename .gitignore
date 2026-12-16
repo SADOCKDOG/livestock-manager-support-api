@@ -4,3 +4,6 @@ node_modules/
 dist/
 *.log
 .DS_Store
+
+# Índice de conocimiento del agente: incluye documentación técnica, se publica en KV
+.conocimiento/

@@ -180,6 +180,8 @@ export async function tokenDeAcceso(
 
 const STORE_ID_SOPORTE_MS = '9P4577W3B0D2';
 const RECURRENCE_ACTIVA = 'Active';
+/** Microsoft esta reintentando el cobro: la suscripcion sigue siendo del cliente. */
+const RECURRENCE_COBRO_PENDIENTE = 'InDunning';
 const URL_SUSCRIPCIONES = 'https://purchase.mp.microsoft.com/v8.0/b2b/recurrences/query';
 
 interface SuscripcionB2B {
@@ -189,7 +191,17 @@ interface SuscripcionB2B {
   autoRenew?: boolean;
   recurrenceState?: string;
   expirationTime?: string;
+  /** Cuando pierde el acceso si la renovacion automatica falla. No siempre viene. */
+  expirationTimeWithGrace?: string;
   isTrial?: boolean;
+}
+
+/** Hasta cuando da acceso: la caducidad, o el final de la gracia si es posterior. */
+function finDeAcceso(s: SuscripcionB2B): number {
+  const fechas = [s.expirationTime, s.expirationTimeWithGrace]
+    .map((f) => Date.parse(f ?? ''))
+    .filter((f) => Number.isFinite(f));
+  return fechas.length ? Math.max(...fechas) : NaN;
 }
 
 function base64UrlATexto(tramo: string): string {
@@ -225,11 +237,11 @@ export function interpretarSuscripcion(
   }
 
   const activas = nuestras
-    .filter((s) => s.recurrenceState === RECURRENCE_ACTIVA)
-    .sort(
-      (a, b) =>
-        (Date.parse(b.expirationTime ?? '') || 0) - (Date.parse(a.expirationTime ?? '') || 0),
-    );
+    // InDunning tambien: mientras dura, la Store no deja volver a comprarla, asi
+    // que cortar aqui deja al cliente sin soporte y sin forma de renovar.
+    .filter((s) => s.recurrenceState === RECURRENCE_ACTIVA
+      || s.recurrenceState === RECURRENCE_COBRO_PENDIENTE)
+    .sort((a, b) => (finDeAcceso(b) || 0) - (finDeAcceso(a) || 0));
   const item = activas[0];
 
   const base: LicenciaWindows = {
@@ -257,12 +269,17 @@ export function interpretarSuscripcion(
   if (!item) {
     return { ...base, motivo: 'La suscripcion del soporte no esta activa' };
   }
-  const finMs = item.expirationTime ? Date.parse(item.expirationTime) : NaN;
+  const finMs = finDeAcceso(item);
   if (!Number.isFinite(finMs)) {
     return { ...base, motivo: 'La suscripcion no tiene fecha de caducidad' };
   }
   if (finMs <= ahoraMs) {
-    return { ...base, motivo: 'La suscripcion ha caducado' };
+    return {
+      ...base,
+      motivo: item.recurrenceState === RECURRENCE_COBRO_PENDIENTE
+        ? 'Microsoft no ha podido cobrar la renovación. Revisa tu forma de pago en account.microsoft.com/services y vuelve a intentarlo.'
+        : 'La suscripcion ha caducado',
+    };
   }
   return {
     ...base,

@@ -15,6 +15,7 @@ import { Hono, type Context } from 'hono';
 import {
   estructurarReporte,
   redactarRespuestaInicial,
+  redactarNotaTecnica,
   redactarRespuestaSeguimiento,
   registrarResultadoIA,
 } from '../services/ai';
@@ -121,7 +122,7 @@ async function agenteResponde(
   contexto: ContextoApp,
 ): Promise<void> {
   const id = borrador.ticket_id;
-  const resultado = await redactarRespuestaInicial(env.AI, borrador, contexto)
+  const resultado = await redactarRespuestaInicial(env.AI, borrador, contexto, env.TICKETS_KV)
     .catch(() => ({ categoria: 'interno' } as const));
   const categoria = 'categoria' in resultado ? resultado.categoria : undefined;
   const texto = 'valor' in resultado ? resultado.valor : ACUSE_DE_RESERVA;
@@ -139,6 +140,10 @@ async function agenteResponde(
   }
 
   registrarResultadoIA(id, 'primera_respuesta', analisis, categoria);
+  // Despues de que el usuario ya tenga su respuesta: la nota es solo para el equipo.
+  const nota = redactarNotaTecnica(env.AI, env.TICKETS_KV, borrador, contexto)
+    .then((texto) => (texto ? comentarIssue(env, numeroIssue, texto) : false))
+    .catch(() => false);
   try {
     const comentario = comentarioPrimeraRespuesta(limpiarTexto(texto, 20_000));
     const publicado = await comentarIssue(env, numeroIssue, comentario);
@@ -156,6 +161,7 @@ async function agenteResponde(
     // El resultado ya está disponible en la app aunque falle la copia en GitHub.
   }
   registrarResultadoIA(id, 'primera_respuesta', 'fallido', 'github');
+  await nota;
 }
 
 /**
@@ -199,6 +205,7 @@ async function agenteSigue(
       ticket.ticket_id,
       hilo,
       ticket.estado === 'curso',
+      env.TICKETS_KV,
     );
     if (!decision.texto) return;
 
