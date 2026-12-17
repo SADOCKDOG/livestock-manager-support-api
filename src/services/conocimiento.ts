@@ -167,7 +167,7 @@ export const FICHAS: Ficha[] = [
     clave: 'incidencias',
     titulo: 'Cómo funcionan las incidencias',
     temas: ['incidencia', 'ticket', 'respuesta', 'resuelta', 'estado', 'historial', 'me contestan', 'persona'],
-    texto: 'Se abren desde Soporte y se siguen en Mis incidencias, donde también se contesta. Contesta primero el asistente automático y después el equipo. Pasan por enviada, analizada, en revisión, en curso y resuelta. Resuelta es una propuesta: la incidencia se cierra cuando el usuario confirma que le funciona, y puede decir que sigue fallando.',
+    texto: 'Para consultar una incidencia ya enviada, abre Soporte, entra en Mis incidencias y pulsa el título de la incidencia: se abre su detalle, donde puedes leer las respuestas en el apartado Respuestas. No hace falta crear otra incidencia. Si necesitas añadir información o contestar, escribe en el campo al final del detalle y pulsa Enviar; el mensaje queda en esa misma incidencia. La respuesta automática y las del equipo aparecen en ese hilo. Las incidencias pasan por enviada, analizada, en revisión, en curso y resuelta. Resuelta es una propuesta: la incidencia se cierra cuando el usuario confirma que le funciona, y puede decir que sigue fallando.',
   },
   {
     clave: 'arranque',

@@ -3,7 +3,8 @@
  * Genera el índice de conocimiento del agente de soporte.
  *
  *   node scripts/indexar-conocimiento.mjs              genera .conocimiento/indice.json
- *   node scripts/indexar-conocimiento.mjs --publicar   y lo sube a KV de producción
+ *   node scripts/indexar-conocimiento.mjs --publicar      y lo sube a KV de producción
+ *   node scripts/indexar-conocimiento.mjs --publicar-qa   y lo sube al KV aislado de QA
  *
  * Fuentes: los manuales de la app (origin/master del maestro) para contestar al
  * usuario, y docs/dev para la nota interna al equipo. Rutas por defecto dentro de
@@ -17,19 +18,20 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { partir } from './segmentar-conocimiento.mjs';
 
 const RAIZ = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const publicarProduccion = process.argv.includes('--publicar');
+const publicarQA = process.argv.includes('--publicar-qa');
+if (publicarProduccion && publicarQA) {
+  throw new Error('Elige un único destino: --publicar o --publicar-qa.');
+}
 const MAESTRO = process.env.LIVESTOCK_MAESTRO ?? join(homedir(), 'repo', 'LIVESTOCK-MANAGER');
 const DOCS = process.env.LIVESTOCK_DOCS_DEV ?? join(homedir(), 'repo', 'docs', 'dev');
 const MODELO = '@cf/baai/bge-m3';
 const CLAVE = 'conocimiento:indice';
-const NAMESPACE = readFileSync(join(RAIZ, 'wrangler.toml'), 'utf8')
-  .match(/\[\[env\.production\.kv_namespaces\]\][\s\S]*?id = "([0-9a-f]+)"/)?.[1];
-
 const SIN_MANUAL = new Set(['manual/changelog.html', 'manual/manual_testers.html', 'manual/index.html']);
 const SIN_DOC = new Set(['validar-en-local-con-sesion.md']);
-const MAX = 1100;
-const MIN = 120;
 
 const ENTIDADES = { amp: '&', lt: '<', gt: '>', quot: '"', nbsp: ' ', aacute: 'á', eacute: 'é', iacute: 'í', oacute: 'ó', uacute: 'ú', ntilde: 'ñ', uuml: 'ü', Aacute: 'Á', Eacute: 'É', Iacute: 'Í', Oacute: 'Ó', Uacute: 'Ú', Ntilde: 'Ñ', laquo: '«', raquo: '»', mdash: '—', iquest: '¿', ordm: 'º', ordf: 'ª' };
 const plano = (html) => html
@@ -45,19 +47,6 @@ const plano = (html) => html
   .replace(/var\(--[\w-]+\)/g, ' ')
   .replace(/\s+/g, ' ')
   .trim();
-
-function partir(texto) {
-  const salida = [];
-  let resto = texto;
-  while (resto.length > MAX) {
-    let corte = resto.lastIndexOf('. ', MAX);
-    if (corte < MAX / 2) corte = resto.lastIndexOf(' ', MAX);
-    salida.push(resto.slice(0, corte + 1).trim());
-    resto = resto.slice(corte + 1);
-  }
-  if (resto.trim().length >= MIN || !salida.length) salida.push(resto.trim());
-  return salida.filter((t) => t.length >= MIN);
-}
 
 const trozos = [];
 const git = (...a) => execFileSync('git', ['-C', MAESTRO, '-c', 'core.quotepath=false', ...a], { encoding: 'utf8', maxBuffer: 64e6 });
@@ -126,8 +115,20 @@ const json = JSON.stringify({ modelo: MODELO, trozos });
 writeFileSync(salida, json);
 console.log(`Índice generado: ${salida} (${Math.round(json.length / 1024)} KB)`);
 
-if (process.argv.includes('--publicar')) {
-  if (!NAMESPACE) throw new Error('No encuentro el namespace de producción en wrangler.toml');
-  const p = spawnSync(process.execPath, [wrangler, 'kv', 'key', 'put', CLAVE, '--path', salida, '--namespace-id', NAMESPACE, '--remote'], { cwd: RAIZ, stdio: 'inherit' });
+if (publicarProduccion || publicarQA) {
+  const esQA = publicarQA;
+  const config = readFileSync(join(RAIZ, esQA ? 'qa/wrangler.qa.toml' : 'wrangler.toml'), 'utf8');
+  const seccion = config.match(
+    esQA
+      ? /\[\[kv_namespaces\]\][\s\S]*?(?=\n\[\[|\n\[|$)/
+      : /\[\[env\.production\.kv_namespaces\]\][\s\S]*?(?=\n\[\[|\n\[|$)/,
+  )?.[0];
+  const namespace = seccion?.match(/binding = "TICKETS_KV"[\s\S]*?id = "([0-9a-f]+)"/)?.[1];
+  if (!namespace) {
+    throw new Error(`No encuentro el namespace ${esQA ? 'de QA en qa/wrangler.qa.toml' : 'de producción en wrangler.toml'}`);
+  }
+  const destino = esQA ? 'QA' : 'producción';
+  console.log(`Publicando el índice en KV de ${destino}.`);
+  const p = spawnSync(process.execPath, [wrangler, 'kv', 'key', 'put', CLAVE, '--path', salida, '--namespace-id', namespace, '--remote'], { cwd: RAIZ, stdio: 'inherit' });
   process.exit(p.status ?? 1);
 }
