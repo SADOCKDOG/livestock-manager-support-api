@@ -159,9 +159,11 @@ async function agenteResponde(
     }
   } catch {
     // El resultado ya está disponible en la app aunque falle la copia en GitHub.
+  } finally {
+    // También se espera la nota interna si alguna rama termina con return.
+    await nota;
   }
   registrarResultadoIA(id, 'primera_respuesta', 'fallido', 'github');
-  await nota;
 }
 
 /**

@@ -40,6 +40,11 @@ for (const [pregunta, clave] of CASOS) {
   });
 }
 
+test('consultar respuestas recupera el recorrido completo sin abrir otra incidencia', () => {
+  const contexto = recuperarConocimiento('¿Dónde puedo consultar las respuestas a una incidencia ya enviada sin abrir otra?');
+  assert.match(contexto, /abre Soporte.*Mis incidencias.*pulsa el título.*Respuestas.*No hace falta crear otra incidencia.*campo.*Enviar/is);
+});
+
 test('un texto sin relacion no aporta conocimiento', () => {
   assert.equal(recuperarConocimiento('xyz abc 123'), '');
 });
