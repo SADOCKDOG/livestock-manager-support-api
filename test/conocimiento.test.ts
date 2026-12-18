@@ -33,6 +33,7 @@ const CASOS: Array<[string, string]> = [
   ['como saco un informe en pdf', 'informes'],
   ['donde estan los gastos de la finca', 'gastos'],
   ['donde veo el libro de ventas y albaranes de venta', 'libro_ventas'],
+  ['donde puedo ver la trazabilidad 360 de un animal', 'trazabilidad_360'],
   ['donde consulto la trazabilidad porcina de una partida', 'trazabilidad_porcina'],
   ['se me ha caducado la suscripcion y no puedo renovar', 'licencia_soporte'],
   ['me contestara una persona a la incidencia?', 'incidencias'],

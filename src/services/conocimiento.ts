@@ -170,6 +170,12 @@ export const FICHAS: Ficha[] = [
     texto: 'Hay dos pantallas distintas: el informe histórico está en Informes, categoría CoMer, pestaña Ventas (también accesible desde Más, Libro Ventas en móvil). En la vista de escritorio, CoMer incluye además el Libro de Ventas operativo, que permite buscar, filtrar y gestionar albaranes y facturas.',
   },
   {
+    clave: 'trazabilidad_360',
+    titulo: 'Trazabilidad 360° e historial completo de un animal',
+    temas: ['360', 'trazabilidad', 'historico del animal', 'historial del animal', 'linea de tiempo', 'timeline', 'ciclo de vida'],
+    texto: 'La Trazabilidad 360° de un animal no está en el menú Informes y Doc ni como entrada suelta del menú lateral: se abre desde la ficha de ese animal. Entra en GeGan, Animales, busca el animal, pulsa FICHA para abrir su ficha y dentro pulsa el botón 360°. Desde ahí verás su línea de tiempo completa (alta, pesajes, tratamientos, reproducción y movimientos). Para lotes de porcino por partida (RD 787/2023), la entrada específica es Trazabilidad Porcina en GeGan o en ExPro, Trámites.',
+  },
+  {
     clave: 'trazabilidad_porcina',
     titulo: 'Trazabilidad porcina por partida (RD 787/2023)',
     temas: ['porcino', 'porcina', 'cerdo', 'partida', '787', 'trazabilidad'],
