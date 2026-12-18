@@ -44,4 +44,4 @@ jobs:
             echo "::warning::CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID not configured; failing closed without publishing."
             exit 1
           fi
-          node scripts/indexar-conocimiento.mjs --publicar
+          node scripts/indexar-conocimiento.mjs --solo-manuales --publicar
