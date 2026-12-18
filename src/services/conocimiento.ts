@@ -153,9 +153,27 @@ export const FICHAS: Ficha[] = [
   },
   {
     clave: 'informes',
-    titulo: 'Informes, PDF y Excel',
-    temas: ['informe', 'pdf', 'excel', 'csv', 'imprimir', 'exportar', 'descargar', 'compartir', 'manual'],
-    texto: 'Los informes están en Más, Informes (en Windows, Informes y Doc). En Android los PDF se abren con el menú de compartir del móvil; en Windows se pide dónde guardarlos. Excel y algunas exportaciones son de Premium. Los manuales están en Manuales, con su botón PDF.',
+    titulo: 'Informes, Exportación Oficial, PDF y Excel',
+    temas: ['informe', 'pdf', 'excel', 'csv', 'zip', 'imprimir', 'exportar', 'descargar', 'compartir', 'manual'],
+    texto: 'Los informes están en Más, Informes (en Windows, Informes y Doc), organizados en cinco categorías: General, GeGan, ExPro, CoMer y Libros. En Exportación Oficial el botón Todo exporta REGA, movimientos y producción por separado; no genera un archivo ZIP de ocho CSV. El Cuaderno Digital es una pantalla aparte con PDF, CSV SIGGAN e impresión. En Android los PDF se abren con el menú de compartir del móvil; en Windows se pide dónde guardarlos. Excel y algunas exportaciones son de Premium. Los manuales están en Manuales, con buscador de contenido y botón PDF.',
+  },
+  {
+    clave: 'gastos',
+    titulo: 'Gastos y finanzas de la explotación',
+    temas: ['gasto', 'finanzas', 'factura recibida', 'coste', 'pienso pagado', 'donde estan los gastos'],
+    texto: 'Los gastos se consultan y registran en ExPro, Finanzas, Resumen (y sus categorías de gasto en el submenú). Ya no aparecen en la hoja Más. Desde el resumen puedes ver el historial reciente y registrar un nuevo gasto.',
+  },
+  {
+    clave: 'libro_ventas',
+    titulo: 'Libro de Ventas operativo e informe de Ventas',
+    temas: ['libro de ventas', 'libro ventas', 'albaranes de venta', 'facturas de venta', 'historial de ventas'],
+    texto: 'Hay dos pantallas distintas: el informe histórico está en Informes, categoría CoMer, pestaña Ventas (también accesible desde Más, Libro Ventas en móvil). En la vista de escritorio, CoMer incluye además el Libro de Ventas operativo, que permite buscar, filtrar y gestionar albaranes y facturas.',
+  },
+  {
+    clave: 'trazabilidad_porcina',
+    titulo: 'Trazabilidad porcina por partida (RD 787/2023)',
+    temas: ['porcino', 'porcina', 'cerdo', 'partida', '787', 'trazabilidad'],
+    texto: 'La consulta de trazabilidad porcina por partida está en GeGan, Trazabilidad Porcina, y también desde ExPro, Trámites, Trazabilidad Porcina RD 787. Permite consultar el historial de la partida dentro de la app, aunque no sustituye la presentación oficial ante la administración.',
   },
   {
     clave: 'gastos',
