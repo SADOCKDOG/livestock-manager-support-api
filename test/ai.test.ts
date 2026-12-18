@@ -106,6 +106,8 @@ test('los tres usos reciben siempre los hechos de la app y nada interno de desar
     assert.match(sistema, /NUNCA sugieras desinstalar/);
     assert.doesNotMatch(sistema, /MSIX|GitHub|npm run|Partner Center|adb |tauri/i);
   }
+  assert.match(sistemas[1]!, /no repitas esa ruta/i);
+  assert.match(sistemas[2]!, /no repitas esa ruta/i);
 });
 
 test('un consejo que borraría los datos nunca llega al usuario', async () => {

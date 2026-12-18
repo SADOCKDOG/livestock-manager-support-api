@@ -28,7 +28,12 @@ const CASOS: Array<[string, string]> = [
   ['el silo no me dice los dias de autonomia', 'silos'],
   ['necesito la guia de movimiento', 'tramites'],
   ['quiero meter mis parcelas del sigpac', 'zonas'],
+  ['no encuentro los documentos dimoe que ya estan registrados', 'archivo_dimoe'],
+  ['donde esta el historial de guias dimoe', 'archivo_dimoe'],
   ['como saco un informe en pdf', 'informes'],
+  ['donde estan los gastos de la finca', 'gastos'],
+  ['donde veo el libro de ventas y albaranes de venta', 'libro_ventas'],
+  ['donde consulto la trazabilidad porcina de una partida', 'trazabilidad_porcina'],
   ['se me ha caducado la suscripcion y no puedo renovar', 'licencia_soporte'],
   ['me contestara una persona a la incidencia?', 'incidencias'],
   ['la app se queda cargando', 'arranque'],
@@ -43,6 +48,13 @@ for (const [pregunta, clave] of CASOS) {
 test('consultar respuestas recupera el recorrido completo sin abrir otra incidencia', () => {
   const contexto = recuperarConocimiento('¿Dónde puedo consultar las respuestas a una incidencia ya enviada sin abrir otra?');
   assert.match(contexto, /abre Soporte.*Mis incidencias.*pulsa el título.*Respuestas.*No hace falta crear otra incidencia.*campo.*Enviar/is);
+});
+
+test('el archivo DIMOE se distingue de la emision de guias y de Informes', () => {
+  const contexto = recuperarConocimiento('no encuentro los documentos DIMOE registrados');
+  assert.match(contexto, /Informes y Documentación.*Documentos DIMOE/is);
+  assert.match(contexto, /no dentro de la pantalla Informes/i);
+  assert.match(contexto, /Trámites.*emitir guías, no para consultar el archivo/i);
 });
 
 test('un texto sin relacion no aporta conocimiento', () => {
