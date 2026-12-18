@@ -4,7 +4,13 @@ Backend de soporte con IA para Livestock Manager. Recibe incidencias desde la ap
 
 Repo independiente de `LIVESTOCK-MANAGER` y `livestock-desktop`: no comparte historial git ni build. El ciclo de vida completo de una incidencia está más abajo, en «Cómo funciona una incidencia».
 
-> **Disponibilidad:** el soporte con IA es un complemento opcional de Livestock Manager, con suscripción mensual renovable; la app funciona completa sin él. Cada usuario tiene un máximo diario de incidencias y de mensajes (`MAX_TICKETS_PER_DAY` y `MAX_MENSAJES_PER_DAY`). Este backend lo consumen la versión de Android 4.10.8, en prueba cerrada y aún no disponible para usuario final, y la versión de Windows nativa 4.11.24.0.
+> **Disponibilidad:** el soporte con IA es un complemento opcional de Livestock Manager, con suscripción mensual renovable; la app funciona completa sin él. Cada usuario tiene un máximo diario de incidencias y de mensajes (`MAX_TICKETS_PER_DAY` y `MAX_MENSAJES_PER_DAY`). Este backend lo consumen la versión de Android `4.10.13 (535)` (prueba cerrada) y la versión nativa de Windows `4.11.30.0 (554)` (Microsoft Store).
+
+## CI, Gobernanza y Reindexado Automático (AI-GRC v2)
+
+- **Branch Protection (`main`) + CI obligatorio (`.github/workflows/ci.yml`):** ejecuta tests (`npm test`) y typecheck (`tsc --noEmit`) en cada PR.
+- **Environment protegido `production`:** revisión obligatoria del propietario para despliegues a producción.
+- **Reindexado automático de la base de conocimiento (`.github/workflows/reindex-kv.yml`):** se dispara automáticamente por evento `repository_dispatch` (`manuals-updated`) cuando cambian manuales en `LIVESTOCK-MANAGER` (o manualmente vía `workflow_dispatch`), ejecutando `scripts/indexar-conocimiento.mjs --solo-manuales --subir` y preservando los chunks de equipo en Cloudflare KV (`conocimiento:indice`).
 
 ## Stack
 
