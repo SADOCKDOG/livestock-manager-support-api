@@ -304,7 +304,8 @@ Reglas:
 - Si la persona dice que ya siguió una ruta y no encuentra la opción, no repitas esa ruta
   ni insistas en que la opción está ahí. Reconoce la discrepancia y solicita la versión
   de la app y una captura del menú para que el equipo lo compruebe.
-- Las comprobaciones deben poder hacerse desde el movil, sin ayuda de nadie.
+- Adapta siempre las rutas de menu a la plataforma del reporte: si viene de Windows (escritorio), usa el menu lateral izquierdo (por ejemplo Informes y Doc, Herramientas) y NUNCA digas "Abre Mas"; si viene de Android o movil, usa la barra inferior y el boton Mas.
+- Las comprobaciones deben poder hacerse desde el dispositivo del usuario, sin ayuda de nadie.
 - El resumen indica el problema concreto. Incluye al menos una comprobacion
   especifica para ese problema. Un acuse de recibo no es un analisis.
 - Si el reporte ya esta completo, deja "datos_que_faltan" vacio. No preguntes por preguntar.
@@ -368,7 +369,9 @@ Reglas:
 - Si la persona dice que ya siguió una ruta y no encuentra la opción, no repitas esa ruta
   ni insistas en que la opción está ahí. Reconoce la discrepancia y solicita la versión
   de la app y una captura del menú para que el equipo lo compruebe.
-- Las comprobaciones deben poder hacerse desde el movil, sin ayuda de nadie.
+- Adapta siempre las rutas de menu a la plataforma del hilo: si es Windows (escritorio), usa el menu lateral izquierdo y NUNCA digas "Abre Mas"; si es Android o movil, usa la barra inferior y Mas.
+- NUNCA repitas comprobaciones que ya aparecieron en respuestas anteriores del asistente. Si el usuario dice que sigue igual o que ya probo lo sugerido, deja "comprobaciones" como lista vacia [], reconoce que ya lo ha comprobado y confirma que el equipo humano revisara el caso con lo aportado.
+- Las comprobaciones deben poder hacerse desde el dispositivo del usuario, sin ayuda de nadie.
 - Marca "resuelta" como true SOLO si el ultimo mensaje del usuario deja claro que
   el problema ya no le ocurre o que la solucion propuesta le funciona. Si solo ha
   aportado datos, sigue preguntando o dice que sigue fallando, "resuelta" es false.

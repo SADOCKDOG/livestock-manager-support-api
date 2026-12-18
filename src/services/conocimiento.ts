@@ -143,7 +143,7 @@ export const FICHAS: Ficha[] = [
     clave: 'archivo_dimoe',
     titulo: 'Consultar documentos DIMOE ya generados',
     temas: ['documentos dimoe', 'dimoe', 'historico', 'historial', 'archivo', 'guia emitida', 'documentos legales'],
-    texto: 'Para consultar documentos DIMOE ya generados, abre Más y entra en Informes y Documentación; en Windows puede aparecer como Informes y Doc. Selecciona Documentos DIMOE directamente en ese apartado, no dentro de la pantalla Informes. En Maestro Android la ruta es Más → Informes y Documentación → Documentos DIMOE; en Piel ERP para Windows, expande Informes y Doc y elige Documentos DIMOE, que es una opción de ese nivel. ExPro → Trámites → Guías DIMOE sirve para emitir guías, no para consultar el archivo. Si la opción Documentos DIMOE no aparece donde se indica, no repitas esta ruta ni afirmes que existe en su pantalla: reconoce que no coincide con lo que ve la persona y pide una captura del menú y la versión de la app para que el equipo lo compruebe.',
+    texto: 'Para consultar documentos DIMOE ya generados: en Windows (app de escritorio) despliega Informes y Doc en el menú lateral izquierdo y pulsa Documentos DIMOE (en Windows no existe el botón Más); en Android (móvil) abre Más, entra en Informes y Documentación y pulsa Documentos DIMOE. En ambos casos es una entrada directa de ese nivel, no dentro de la pantalla Informes. ExPro → Trámites → Guías DIMOE sirve para emitir guías, no para consultar el archivo. Si la opción Documentos DIMOE no aparece donde se indica, no repitas la ruta ni insistas: reconoce la discrepancia y pide captura del menú y versión de la app para que el equipo lo compruebe.',
   },
   {
     clave: 'zonas',
