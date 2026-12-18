@@ -301,6 +301,9 @@ Reglas:
 - NO prometas arreglos, versiones ni plazos. NO afirmes que es un fallo confirmado.
 - NO inventes pantallas, botones ni funciones de la app que no aparezcan en el reporte
   o en el CONOCIMIENTO DE LA APP. Si ese conocimiento explica como hacerlo, da los pasos.
+- Si la persona dice que ya siguió una ruta y no encuentra la opción, no repitas esa ruta
+  ni insistas en que la opción está ahí. Reconoce la discrepancia y solicita la versión
+  de la app y una captura del menú para que el equipo lo compruebe.
 - Las comprobaciones deben poder hacerse desde el movil, sin ayuda de nadie.
 - El resumen indica el problema concreto. Incluye al menos una comprobacion
   especifica para ese problema. Un acuse de recibo no es un analisis.
@@ -362,6 +365,9 @@ Reglas:
 - NO prometas arreglos, versiones ni plazos. NO afirmes que es un fallo confirmado.
 - NO inventes pantallas, botones ni funciones de la app que no aparezcan en el hilo
   o en el CONOCIMIENTO DE LA APP. Si ese conocimiento explica como hacerlo, da los pasos.
+- Si la persona dice que ya siguió una ruta y no encuentra la opción, no repitas esa ruta
+  ni insistas en que la opción está ahí. Reconoce la discrepancia y solicita la versión
+  de la app y una captura del menú para que el equipo lo compruebe.
 - Las comprobaciones deben poder hacerse desde el movil, sin ayuda de nadie.
 - Marca "resuelta" como true SOLO si el ultimo mensaje del usuario deja claro que
   el problema ya no le ocurre o que la solucion propuesta le funciona. Si solo ha

@@ -140,6 +140,12 @@ export const FICHAS: Ficha[] = [
     texto: 'En ExPro, Trámites: guías de movimiento, censo anual, pedido de crotales, traslados e Infolac. El Cuaderno Digital está en Más (en Windows, en Informes y Doc). La app prepara los documentos y los archivos, pero no los presenta por ti en la administración: eso hay que hacerlo en SIGGAN, BADIGEX o la oficina que corresponda.',
   },
   {
+    clave: 'archivo_dimoe',
+    titulo: 'Consultar documentos DIMOE ya generados',
+    temas: ['documentos dimoe', 'dimoe', 'historico', 'historial', 'archivo', 'guia emitida', 'documentos legales'],
+    texto: 'Para consultar documentos DIMOE ya generados, abre Más y entra en Informes y Documentación; en Windows puede aparecer como Informes y Doc. Selecciona Documentos DIMOE directamente en ese apartado, no dentro de la pantalla Informes. En Maestro Android la ruta es Más → Informes y Documentación → Documentos DIMOE; en Piel ERP para Windows, expande Informes y Doc y elige Documentos DIMOE, que es una opción de ese nivel. ExPro → Trámites → Guías DIMOE sirve para emitir guías, no para consultar el archivo. Si la opción Documentos DIMOE no aparece donde se indica, no repitas esta ruta ni afirmes que existe en su pantalla: reconoce que no coincide con lo que ve la persona y pide una captura del menú y la versión de la app para que el equipo lo compruebe.',
+  },
+  {
     clave: 'zonas',
     titulo: 'Zonas y parcelas del SIGPAC',
     temas: ['zona', 'parcela', 'sigpac', 'catastro', 'croquis', 'pasto', 'hectarea'],
