@@ -23,6 +23,7 @@ import { partir } from './segmentar-conocimiento.mjs';
 const RAIZ = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const publicarProduccion = process.argv.includes('--publicar');
 const publicarQA = process.argv.includes('--publicar-qa');
+const soloManuales = process.argv.includes('--solo-manuales');
 if (publicarProduccion && publicarQA) {
   throw new Error('Elige un único destino: --publicar o --publicar-qa.');
 }
@@ -62,20 +63,22 @@ for (const ruta of git('ls-tree', '-r', '--name-only', 'origin/master', 'manual/
     }
   }
 }
-for (const nombre of readdirSync(DOCS).sort()) {
-  if (!nombre.endsWith('.md') || SIN_DOC.has(nombre)) continue;
-  const md = readFileSync(join(DOCS, nombre), 'utf8').replace(/\r\n/g, '\n');
-  const titulo = md.match(/^# (.+)$/m)?.[1] ?? nombre;
-  for (const seccion of md.split(/(?=^#{2,3} )/m)) {
-    const apartado = seccion.match(/^#{2,3} (.+)$/m)?.[1];
-    for (const x of partir(seccion.replace(/\s+/g, ' ').trim())) {
-      trozos.push({ a: 'equipo', t: apartado ? `${titulo} · ${apartado}` : titulo, x });
+if (!soloManuales) {
+  for (const nombre of readdirSync(DOCS).sort()) {
+    if (!nombre.endsWith('.md') || SIN_DOC.has(nombre)) continue;
+    const md = readFileSync(join(DOCS, nombre), 'utf8').replace(/\r\n/g, '\n');
+    const titulo = md.match(/^# (.+)$/m)?.[1] ?? nombre;
+    for (const seccion of md.split(/(?=^#{2,3} )/m)) {
+      const apartado = seccion.match(/^#{2,3} (.+)$/m)?.[1];
+      for (const x of partir(seccion.replace(/\s+/g, ' ').trim())) {
+        trozos.push({ a: 'equipo', t: apartado ? `${titulo} · ${apartado}` : titulo, x });
+      }
     }
   }
 }
 const cuenta = (a) => trozos.filter((t) => t.a === a).length;
 console.log(`${trozos.length} fragmentos: ${cuenta('usuario')} de manuales, ${cuenta('equipo')} de documentación técnica`);
-if (!cuenta('usuario') || !cuenta('equipo')) throw new Error('Falta una de las dos fuentes; no se genera un índice a medias.');
+if (!cuenta('usuario') || (!soloManuales && !cuenta('equipo'))) throw new Error('Falta una de las dos fuentes; no se genera un índice a medias.');
 
 const tmp = mkdtempSync(join(tmpdir(), 'indice-soporte-'));
 writeFileSync(join(tmp, 'worker.js'), `export default { async fetch(req, env) {
@@ -109,14 +112,7 @@ try {
   try { rmSync(tmp, { recursive: true, force: true }); } catch { /* wrangler puede tardar en soltar la carpeta */ }
 }
 
-mkdirSync(join(RAIZ, '.conocimiento'), { recursive: true });
-const salida = join(RAIZ, '.conocimiento', 'indice.json');
-const json = JSON.stringify({ modelo: MODELO, trozos });
-writeFileSync(salida, json);
-console.log(`Índice generado: ${salida} (${Math.round(json.length / 1024)} KB)`);
-
-if (publicarProduccion || publicarQA) {
-  const esQA = publicarQA;
+function resolverNamespace(esQA) {
   const config = readFileSync(join(RAIZ, esQA ? 'qa/wrangler.qa.toml' : 'wrangler.toml'), 'utf8');
   const seccion = config.match(
     esQA
@@ -127,6 +123,37 @@ if (publicarProduccion || publicarQA) {
   if (!namespace) {
     throw new Error(`No encuentro el namespace ${esQA ? 'de QA en qa/wrangler.qa.toml' : 'de producción en wrangler.toml'}`);
   }
+  return namespace;
+}
+
+if (soloManuales && (publicarProduccion || publicarQA)) {
+  const namespace = resolverNamespace(publicarQA);
+  const prev = spawnSync(process.execPath, [wrangler, 'kv', 'key', 'get', CLAVE, '--namespace-id', namespace, '--remote'], {
+    cwd: RAIZ,
+    encoding: 'utf8',
+    maxBuffer: 64e6,
+  });
+  if (prev.status === 0 && prev.stdout) {
+    try {
+      const previo = JSON.parse(prev.stdout);
+      if (previo?.modelo === MODELO && Array.isArray(previo.trozos)) {
+        const equipoPrevio = previo.trozos.filter((t) => t.a === 'equipo');
+        trozos.push(...equipoPrevio);
+        console.log(`Preservados ${equipoPrevio.length} fragmentos de documentación técnica desde KV.`);
+      }
+    } catch { /* si el valor previo no es JSON válido, seguimos solo con manuales */ }
+  }
+}
+
+mkdirSync(join(RAIZ, '.conocimiento'), { recursive: true });
+const salida = join(RAIZ, '.conocimiento', 'indice.json');
+const json = JSON.stringify({ modelo: MODELO, trozos });
+writeFileSync(salida, json);
+console.log(`Índice generado: ${salida} (${Math.round(json.length / 1024)} KB)`);
+
+if (publicarProduccion || publicarQA) {
+  const esQA = publicarQA;
+  const namespace = resolverNamespace(esQA);
   const destino = esQA ? 'QA' : 'producción';
   console.log(`Publicando el índice en KV de ${destino}.`);
   const p = spawnSync(process.execPath, [wrangler, 'kv', 'key', 'put', CLAVE, '--path', salida, '--namespace-id', namespace, '--remote'], { cwd: RAIZ, stdio: 'inherit' });
